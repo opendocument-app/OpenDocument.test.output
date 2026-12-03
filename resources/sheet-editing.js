@@ -16,18 +16,127 @@
   var shared = {
     history: [],
     undone: [],
-    module: null,
-    // one evaluator for every sheet of the page
+    // the steps before it hold another participant's edits, which undo does
+    // not reach
+    floor: 0,
+    // what this page sent and the session has not answered yet, oldest
+    // first, each with how to take it back: `takeBack` until another
+    // participant's edit lands after it, then `inverse`, rewritten past it
+    sent: [],
+    connected: false,
+    // while the page applies another participant's ops: what the editors
+    // record then is not sent
+    remote: false,
+    // one evaluator for every sheet of the page, and for the stream
     formulaModule: function () {
-      if (shared.module === null) {
-        shared.module = window.createOdrFormula();
+      return odr.editing.module();
+    },
+    /// Puts @p entry on the history; a connected page sends its ops.
+    record: function (entry) {
+      shared.history.push(entry);
+      shared.undone = [];
+      if (!shared.remote) {
+        remember(odr.editing.submit(entry.ops), entry.ops, function () {
+          entry.undo();
+          shared.history.splice(shared.history.lastIndexOf(entry), 1);
+        });
       }
-      return shared.module;
     },
   };
   var editors = Array.prototype.map.call(tables, function (table) {
     return bindEditor(table, shared);
   });
+
+  /// The op that takes @p op back, null for one that has none: a deleted row
+  /// or column does not say what it held.
+  function invertOp(op) {
+    var inverse = Object.assign({}, op);
+    switch (op.op) {
+      case "setCell":
+        inverse.from = op.value;
+        inverse.value = op.from;
+        return inverse;
+      case "setCellStyle":
+      case "setRowStyle":
+      case "setColumnStyle":
+        inverse.from = op.style;
+        inverse.style = op.from;
+        return inverse;
+      case "insertRows":
+        inverse.op = "deleteRows";
+        return inverse;
+      case "insertColumns":
+        inverse.op = "deleteColumns";
+        return inverse;
+      default:
+        return null;
+    }
+  }
+
+  /// The ops that take @p ops back, last first; null where one has none.
+  function inverseOf(ops) {
+    var inverse = [];
+    for (var i = ops.length - 1; i >= 0; --i) {
+      var op = invertOp(ops[i]);
+      if (op === null) {
+        return null;
+      }
+      inverse.push(op);
+    }
+    return inverse;
+  }
+
+  /// Keeps how to take back @p ops, which went out in @p transaction;
+  /// nothing where the page is not connected.
+  function remember(transaction, ops, takeBack) {
+    if (transaction !== null) {
+      shared.sent.push({
+        transaction: transaction,
+        takeBack: takeBack,
+        inverse: inverseOf(ops),
+      });
+    }
+  }
+
+  function editorOf(index) {
+    for (var i = 0; i < editors.length; ++i) {
+      if (editors[i].index === index) {
+        return editors[i];
+      }
+    }
+    return null;
+  }
+
+  /// Applies another participant's @p ops, whole or not at all. The page's
+  /// own undo history ends there.
+  function applyRemote(ops) {
+    var start = shared.history.length;
+    var applied = true;
+    shared.remote = true;
+    try {
+      for (var i = 0; i < ops.length && applied; ++i) {
+        var editor = editorOf(ops[i].sheet);
+        applied = editor !== null && editor.apply(ops[i]);
+      }
+    } catch (error) {
+      applied = false;
+    }
+    if (!applied) {
+      while (shared.history.length > start) {
+        shared.history.pop().undo();
+      }
+    }
+    shared.remote = false;
+    if (applied) {
+      shared.floor = shared.history.length;
+      shared.undone = [];
+    }
+    editors.forEach(function (editor) {
+      editor.repaint();
+    });
+    odr.editing.changed();
+    return applied;
+  }
 
   // The editor of the sheet the reader is in, which `odr.sheet` answers for.
   function active() {
@@ -82,7 +191,7 @@
       return editors[0].coalesced(true);
     },
     canUndo: function () {
-      return shared.history.length > 0;
+      return shared.history.length > shared.floor;
     },
     canRedo: function () {
       return shared.undone.length > 0;
@@ -90,12 +199,23 @@
     /// Takes the last step back, on whichever sheet; false where there is
     /// none.
     undo: function () {
-      if (shared.history.length === 0) {
+      if (shared.history.length <= shared.floor) {
         return false;
       }
-      var entry = shared.history.pop();
+      var entry = shared.history[shared.history.length - 1];
+      var inverse = shared.connected ? inverseOf(entry.ops) : [];
+      if (inverse === null) {
+        odr.editing.refuse("unsupportedEdit", { sheet: entry.sheet });
+        return false;
+      }
+      shared.history.pop();
       shared.undone.push(entry);
       entry.replay(entry.undo);
+      remember(odr.editing.submit(inverse), inverse, function () {
+        shared.undone.splice(shared.undone.lastIndexOf(entry), 1);
+        shared.history.push(entry);
+        entry.redo();
+      });
       return true;
     },
     redo: function () {
@@ -105,7 +225,85 @@
       var entry = shared.undone.pop();
       shared.history.push(entry);
       entry.replay(entry.redo);
+      remember(odr.editing.submit(entry.ops), entry.ops, function () {
+        shared.history.splice(shared.history.lastIndexOf(entry), 1);
+        shared.undone.push(entry);
+        entry.undo();
+      });
       return true;
+    },
+    connect: function () {
+      shared.connected = true;
+      shared.sent = [];
+    },
+    disconnect: function () {
+      shared.connected = false;
+      shared.sent = [];
+    },
+    acknowledged: function (transaction) {
+      shared.sent = shared.sent.filter(function (entry) {
+        return entry.transaction > transaction;
+      });
+    },
+    applyRemote: applyRemote,
+    presence: function () {
+      return active().presence();
+    },
+    resolveSelection: function (selection) {
+      var editor = selection.sheet === undefined ? null : editorOf(selection.sheet);
+      return editor === null ? null : editor.resolveSelection(selection);
+    },
+    /// One take-back for what @p event's transaction sent, its inverse
+    /// rewritten past the ops another participant's edit ran as after it.
+    rebase: function (event) {
+      var inverse = [];
+      var at = -1;
+      for (var i = shared.sent.length - 1; i >= 0; --i) {
+        if (shared.sent[i].transaction === event.transaction) {
+          inverse =
+            inverse === null || shared.sent[i].inverse === null
+              ? null
+              : inverse.concat(shared.sent[i].inverse);
+          shared.sent.splice(i, 1);
+          at = i;
+        }
+      }
+      if (at === -1) {
+        return;
+      }
+      if (inverse !== null) {
+        var moved = event.transform(inverse, event.ops, true);
+        inverse = moved === null || moved.conflict ? null : moved.ops;
+      }
+      shared.sent.splice(at, 0, {
+        transaction: event.transaction,
+        takeBack: null,
+        inverse: inverse,
+      });
+    },
+    /// Takes back what the refused @p transactions sent, newest first.
+    /// False where one has no inverse past another participant's edit.
+    rollback: function (transactions) {
+      editors.forEach(function (editor) {
+        editor.close();
+      });
+      var taken = true;
+      for (var i = shared.sent.length - 1; i >= 0; --i) {
+        var entry = shared.sent[i];
+        if (transactions.indexOf(entry.transaction) !== -1) {
+          shared.sent.splice(i, 1);
+          if (entry.takeBack !== null) {
+            entry.takeBack();
+          } else if (entry.inverse === null || !applyRemote(entry.inverse)) {
+            taken = false;
+          }
+        }
+      }
+      editors.forEach(function (editor) {
+        editor.repaint();
+      });
+      odr.editing.changed();
+      return taken;
     },
     format: onActive("format"),
     toggle: onActive("toggle"),
@@ -121,6 +319,7 @@
       });
       shared.history = [];
       shared.undone = [];
+      shared.floor = 0;
       editors.forEach(function (editor) {
         editor.repaint();
       });
@@ -243,10 +442,16 @@
           result.push(op);
         } else if (styles) {
           result[at] = Object.assign({}, op, {
+            from: Object.assign({}, op.from, result[at].from),
             style: Object.assign({}, result[at].style, op.style),
           });
         } else {
-          result[at] = op;
+          // the first write's `from`, as the cell held it before the log
+          var folded = Object.assign({}, op, { from: result[at].from });
+          if (written.has(op)) {
+            written.set(folded, written.get(op));
+          }
+          result[at] = folded;
         }
         if (styles) {
           byKey.forEach(function (index, other) {
@@ -574,6 +779,26 @@
     }
   }
 
+  /// What a cell held as an op's `from`: its formula where it states one,
+  /// else its value as `setCell` spells one.
+  function fromValue(before, formula) {
+    if (formula.formula !== null) {
+      return { type: "formula", formula: formula.formula };
+    }
+    switch (before.type) {
+      case "empty":
+      case "number":
+      case "date":
+      case "time":
+      case "string":
+        return before;
+      case "boolean":
+        return { type: "number", number: before.number ? 1 : 0 };
+      default:
+        return { type: "string", text: before.text || "" };
+    }
+  }
+
   /// The formula a cell states, and what it reads, both null for none.
   function formulaOf(cell) {
     return {
@@ -649,12 +874,13 @@
       sheet: sheet,
       column: column,
       row: row,
+      from: fromValue(before, formulaBefore),
       value: value,
     };
     if (formula.formula !== null) {
       written.set(op, { cell: cell, reads: formula.reads });
     }
-    shared.history.push({
+    shared.record({
       sheet: sheet,
       replay: replay,
       ops: [op],
@@ -671,7 +897,6 @@
         apply(formula, shown, undefined);
       },
     });
-    shared.undone = [];
     repaintStale();
     odr.editing.changed();
     return true;
@@ -956,12 +1181,12 @@
     return shown;
   }
 
-  /// The evaluator of `wasm/formula`, where the page carries one: `<body>`
+  /// The evaluator of `wasm/page`, where the page carries one: `<body>`
   /// states the syntax and the settings it computes with. `module` is null
   /// until it has loaded.
   var formulas = (function () {
     var syntax = document.body.getAttribute("data-odr-formula-syntax");
-    if (syntax === null || typeof window.createOdrFormula !== "function") {
+    if (syntax === null || typeof window.createOdrPage !== "function") {
       return null;
     }
     var settings = {};
@@ -1758,6 +1983,7 @@
     overlay.addEventListener("input", grow);
     overlay.addEventListener("blur", finish);
     overlay.focus();
+    odr.editing.selectionMoved();
     if (typed === null) {
       overlay.select();
     }
@@ -1768,6 +1994,7 @@
     var input = overlay;
     overlay = null;
     editingAt = null;
+    odr.editing.selectionMoved();
     if (input !== null) {
       input.remove();
     }
@@ -2323,7 +2550,75 @@
 
   table.addEventListener("odr-sheet-select", function () {
     reportSelection(false);
+    odr.editing.selectionMoved();
   });
+
+  /// The pin and the focus as `docs/design/presence.md` decision 2 addresses
+  /// them; a header's row or column spans what the page renders. Null where
+  /// nothing is pinned.
+  function presence() {
+    var range = sheetApi.selection();
+    if (range === null) {
+      return null;
+    }
+    var pin = sheetApi.pinned();
+    var anchor =
+      range.focus === null
+        ? { column: range.columns[0], row: range.rows[0] }
+        : { column: pin.column, row: pin.row };
+    var focus =
+      range.focus === null
+        ? { column: range.columns[1], row: range.rows[1] }
+        : range.focus;
+    return {
+      sheet: sheet,
+      ranges: [{ anchor: anchor, focus: focus }],
+      editing: editingAt !== null,
+    };
+  }
+
+  /// Where @p selection shows: its focus cell outlined, dashed until its
+  /// owner has the editor open, and a range wider than that cell tinted.
+  function resolveSelection(selection) {
+    var boxes = [];
+    selection.ranges.forEach(function (range) {
+      var focus = range.focus;
+      boxes.push({
+        rect: function () {
+          return sheetApi.rectOf([focus.column, focus.column], [focus.row, focus.row]);
+        },
+        dashed: !selection.editing,
+      });
+      var columns = [range.anchor.column, focus.column].sort(function (a, b) {
+        return a - b;
+      });
+      var rows = [range.anchor.row, focus.row].sort(function (a, b) {
+        return a - b;
+      });
+      if (columns[0] !== columns[1] || rows[0] !== rows[1]) {
+        boxes.push({
+          rect: function () {
+            return sheetApi.rectOf(columns, rows);
+          },
+          fill: true,
+        });
+      }
+    });
+    var last = selection.ranges[selection.ranges.length - 1];
+    var target = last === undefined ? null : sheetApi.cellAt(last.focus.column, last.focus.row);
+    // a row in a chunk the page has not filled yet; it fills them downwards
+    var unfilled = last !== undefined && target === null && sheetApi.rectOf(
+      [last.focus.column, last.focus.column],
+      [last.focus.row, last.focus.row]
+    ) === null;
+    return {
+      ranges: [],
+      caret: null,
+      boxes: boxes,
+      target: target || table,
+      away: unfilled && table.getBoundingClientRect().height > 0 ? "bottom" : undefined,
+    };
+  }
 
   /// The `style` attribute of the cell and of each element in it, which is
   /// all a format writes.
@@ -2443,14 +2738,26 @@
   }
 
   /// A style op on a cell, or on a row or a column where @p column or @p row
-  /// is null.
-  function styleOp(kind, column, row, style) {
+  /// is null. @p shown is the style the cell, or the first cell of the row or
+  /// column, showed before; the op's `from` takes @p style's keys from it.
+  function styleOp(kind, column, row, style, shown) {
     var op = { op: kind, sheet: sheet };
     if (column !== null) {
       op.column = column;
     }
     if (row !== null) {
       op.row = row;
+    }
+    op.from = {};
+    Object.keys(style).forEach(function (key) {
+      op.from[key] = shown[key];
+    });
+    // the wire has no null colour and no unsized cell
+    if (op.from.color === null) {
+      op.from.color = "#000000";
+    }
+    if (op.from.size === null) {
+      op.from.size = "11pt";
     }
     op.style = Object.assign({}, style);
     return op;
@@ -2524,10 +2831,7 @@
       odr.editing.refuse("unsupportedEdit", { sheet: sheet });
       return false;
     }
-    var befores = [];
-    var afters = [];
     var ops = [];
-    var rows = new Set();
     // a header stands for its whole row or column, past the rendered extent
     var pin = sheetApi.pinned();
     var header = pin.row === null || pin.column === null;
@@ -2537,17 +2841,29 @@
           pin.row === null ? "setColumnStyle" : "setRowStyle",
           pin.column,
           pin.row,
-          style
+          style,
+          styleOf(cells[0].cell)
         )
       );
+    } else {
+      cells.forEach(function (at) {
+        ops.push(styleOp("setCellStyle", at.column, at.row, style, styleOf(at.cell)));
+      });
     }
+    paintCells(cells, style, ops);
+    reportSelection(true);
+    return true;
+  }
+
+  /// Paints @p style on @p cells as one step of @p ops.
+  function paintCells(cells, style, ops) {
+    var befores = [];
+    var afters = [];
+    var rows = new Set();
     cells.forEach(function (at) {
       befores.push(snapshot(at.cell));
       paintCell(at.cell, style);
       afters.push(snapshot(at.cell));
-      if (!header) {
-        ops.push(styleOp("setCellStyle", at.column, at.row, style));
-      }
       rows.add(at.row);
     });
     var reflow = function () {
@@ -2555,7 +2871,7 @@
         sheetApi.reflow(row);
       });
     };
-    shared.history.push({
+    shared.record({
       sheet: sheet,
       replay: replay,
       ops: ops,
@@ -2568,11 +2884,8 @@
         reflow();
       },
     });
-    shared.undone = [];
     reflow();
     odr.editing.changed();
-    reportSelection(true);
-    return true;
   }
 
   /// A mixed selection turns on, as Word does.
@@ -2627,19 +2940,27 @@
     ) {
       return true;
     }
-    var plural = axis === "row" ? "Rows" : "Columns";
     if (index !== null && cutsArray(axis, index, count, insert)) {
       var refused = { sheet: sheet };
       refused[axis] = index;
       odr.editing.refuse("unsupportedEdit", refused);
       return false;
     }
-    var taken =
-      index === null ? null : sheetApi[(insert ? "insert" : "delete") + plural](index, count);
-    var detail = { sheet: sheet };
-    detail[axis] = index;
-    if (taken === null) {
+    if (index === null || !moveLines(axis, insert, index, count)) {
+      var detail = { sheet: sheet };
+      detail[axis] = index;
       odr.editing.refuse("unsupportedEdit", detail);
+      return false;
+    }
+    reportSelection(true);
+    return true;
+  }
+
+  /// Inserts or deletes @p count rows or columns at @p index as one step.
+  function moveLines(axis, insert, index, count) {
+    var plural = axis === "row" ? "Rows" : "Columns";
+    var taken = sheetApi[(insert ? "insert" : "delete") + plural](index, count);
+    if (taken === null) {
       return false;
     }
     var op = { op: (insert ? "insert" : "delete") + plural, sheet: sheet };
@@ -2651,17 +2972,102 @@
     var putBack = function () {
       sheetApi["restore" + plural](index, taken);
     };
-    shared.history.push({
+    shared.record({
       sheet: sheet,
       replay: replay,
       ops: [op],
       undo: insert ? takeOut : putBack,
       redo: insert ? putBack : takeOut,
     });
-    shared.undone = [];
     repaintStale();
     odr.editing.changed();
-    reportSelection(true);
+    return true;
+  }
+
+  /// The cells @p op names: one, or each of a row or column the page shows.
+  /// A cell of the grid past the content is made, and the step owns it.
+  function cellsOf(op) {
+    if (op.op === "setCellStyle") {
+      var cell = sheetApi.cellAt(op.column, op.row);
+      return cell === null ? [] : [{ cell: cell, column: op.column, row: op.row }];
+    }
+    var extent = sheetApi.extent();
+    var result = [];
+    var seen = new Set();
+    var length = op.op === "setRowStyle" ? extent.columns : extent.rows;
+    for (var i = 0; i < length; ++i) {
+      var column = op.op === "setRowStyle" ? i : op.column;
+      var row = op.op === "setRowStyle" ? op.row : i;
+      var at = sheetApi.cellAt(column, row);
+      if (at !== null && !seen.has(at)) {
+        seen.add(at);
+        result.push({ cell: at, column: column, row: row });
+      }
+    }
+    return result;
+  }
+
+  /// Applies another participant's @p op to this sheet; false where it cannot.
+  function applyOp(op) {
+    var axis = STRUCTURE_OPS[op.op];
+    if (axis !== undefined) {
+      close();
+      readersOf();
+      // the grid past the content is empty: nothing moves
+      var index = op[axis];
+      if (axis === "row" ? sheetApi.inGrid(0, index) : sheetApi.inGrid(index, 0)) {
+        return true;
+      }
+      return moveLines(axis, op.op.indexOf("insert") === 0, index, op.count);
+    }
+    var made = null;
+    if (
+      (op.op === "setCell" || op.op === "setCellStyle") &&
+      sheetApi.cellAt(op.column, op.row) === null
+    ) {
+      made = sheetApi.materialize(op.column, op.row);
+      if (made === null) {
+        return false;
+      }
+    }
+    if (op.op === "setCell") {
+      if (
+        op.value.type === "formula" &&
+        (formulas === null || formulas.module === null)
+      ) {
+        return false;
+      }
+      if (editingAt !== null && editingAt.column === op.column && editingAt.row === op.row) {
+        close();
+      }
+      if (write(op.column, op.row, op.value, made)) {
+        return true;
+      }
+      // nothing written is right only where the cell holds the value already
+      var cell = sheetApi.cellAt(op.column, op.row);
+      var holds =
+        cell !== null &&
+        (op.value.type === "formula"
+          ? formulaOf(cell).formula === op.value.formula
+          : formulaOf(cell).formula === null &&
+            same(sheetApi.valueAt(op.column, op.row), op.value));
+      if (made !== null) {
+        sheetApi.unmaterialize(made);
+      }
+      return holds;
+    }
+    if (STYLE_OPS.indexOf(op.op) === -1 || !styles || !valid(op.style)) {
+      return false;
+    }
+    paintCells(cellsOf(op), op.style, [op]);
+    if (made !== null) {
+      var entry = shared.history[shared.history.length - 1];
+      var undo = entry.undo;
+      entry.undo = function () {
+        undo();
+        sheetApi.unmaterialize(made);
+      };
+    }
     return true;
   }
 
@@ -2732,6 +3138,10 @@
 
   return {
     sheet: sheetApi,
+    index: sheet,
+    apply: applyOp,
+    presence: presence,
+    resolveSelection: resolveSelection,
     close: close,
     coalesced: coalesced,
     loadFormulas: loadFormulas,

@@ -20,7 +20,7 @@
 						<x-p style="display:block;margin-top:0cm;margin-bottom:0.106cm;font-family:'Liberation Serif',serif;font-size:12pt;"><br></x-p>
 					</div>
 					<div class="odr-page-body" style="flex:1 0 auto;">
-						<div style="display:block;position:absolute;left:2cm;top:4.5cm;width:8.5cm;z-index:1;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="2">
+						<div class="odr-text-frame" style="display:block;position:absolute;left:2cm;top:4.5cm;width:8.5cm;z-index:1;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="2">
 							<x-p style="display:block;font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="4"><x-s style="font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="5">SCHLAU &amp; BAUER Company Limited</x-s><wbr></x-p>
 							<x-p style="display:block;font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="6"><x-s style="font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="7">Plot 123, XYZ road</x-s><wbr></x-p>
 							<x-p style="display:block;font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="8"><x-s style="font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="9">1001</x-s><wbr></x-p>
@@ -32,7 +32,7 @@
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="18"><x-s style="font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="19"> </x-s><wbr></x-p>
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="20"><br></x-p>
 						</div>
-						<div style="display:block;position:absolute;left:12.501cm;top:4.5cm;width:7.5cm;z-index:2;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="21">
+						<div class="odr-text-frame" style="display:block;position:absolute;left:12.501cm;top:4.5cm;width:7.5cm;z-index:2;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="21">
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="23"><x-s style="font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="24">Conversation partner:</x-s><wbr></x-p>
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="25"><x-s style="font-family:'Arial',sans-serif;font-size:10pt;"><x-s style="font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="27">D</x-s></x-s><x-s style="font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="28">epartment:</x-s><wbr></x-p>
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="29"><x-s style="font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="30">Telephone: </x-s><wbr></x-p>
@@ -40,10 +40,10 @@
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="33"><x-s style="font-family:'Arial',sans-serif;font-size:10pt;font-weight:normal;" data-odr-id="34">E-Mail: </x-s><wbr></x-p>
 							<x-p style="display:block;font-family:'Arial',sans-serif;font-size:10pt;" data-odr-id="35"><br></x-p>
 						</div>
-						<div style="display:block;position:absolute;left:12.501cm;top:8.5cm;width:7.5cm;z-index:3;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="36">
+						<div class="odr-text-frame" style="display:block;position:absolute;left:12.501cm;top:8.5cm;width:7.5cm;z-index:3;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="36">
 							<x-p style="display:block;font-family:'Liberation Sans',sans-serif;font-size:10pt;" data-odr-id="38"><x-s contenteditable="false"><x-s style="font-family:'Liberation Sans',sans-serif;font-size:10pt;">02/14/25</x-s></x-s><wbr></x-p>
 						</div>
-						<div style="display:block;position:absolute;left:2.499cm;top:27.291cm;width:17.5cm;z-index:4;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="41">
+						<div class="odr-text-frame" style="display:block;position:absolute;left:2.499cm;top:27.291cm;width:17.5cm;z-index:4;stroke:#3465a4;fill:rgba(114,159,207,0);" data-odr-id="41">
 							<table style="width:17.2cm;" cellpadding="0" border="0" cellspacing="0">
 								<col style="width:5.733cm;min-width:5.733cm;">
 								<col style="width:5.733cm;min-width:5.733cm;">
@@ -171,10 +171,13 @@
 			<x-p style="display:block;font-family:'Liberation Serif',serif;font-size:12pt;"><br></x-p>
 		</template>
 	</div>
+	<script type="text/javascript" src="../../../resources/blocks.js"></script>
 	<script type="text/javascript" src="../../../resources/search.js"></script>
+	<script type="text/javascript" src="../../../resources/read-aloud.js"></script>
 	<script>
 window.odr = window.odr || {};
 window.odr.errorCodes = {
+  "EditConflict": 55,
   "newLine": 1001,
   "formula": 1002,
   "rich": 1003,
@@ -192,6 +195,7 @@ window.odr.errorCodes = {
 
 	</script>
 	<script type="text/javascript" src="../../../resources/editing.js"></script>
+	<script type="text/javascript" src="../../../resources/highlight.js"></script>
 	<script type="text/javascript" src="../../../resources/document-view.js"></script>
 	<script type="text/javascript" src="../../../resources/pagination.js"></script>
 	<script type="text/javascript" src="../../../resources/document.js"></script>

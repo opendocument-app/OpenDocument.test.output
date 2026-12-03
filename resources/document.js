@@ -59,16 +59,27 @@
 
   // ---------------------------------------------------------------- address
 
-  // ids for the elements this session creates; the render wrote the positive
-  // ones, and replay tells the two apart by the sign
+  // ids for the elements this page creates, `<client>:<n>`; the render wrote
+  // numbers, and replay tells the two apart by the type. A page that is not
+  // connected is client 0.
+  var client = 0;
   var lastMinted = 0;
 
   function mint() {
-    return --lastMinted;
+    return client + ":" + ++lastMinted;
+  }
+
+  /// The id @p text spells: a number the render wrote, else a created id.
+  function idFrom(text) {
+    return /^[0-9]+$/.test(text) ? Number(text) : text;
   }
 
   function idOf(element) {
-    return element === null ? null : Number(element.getAttribute("data-odr-id"));
+    return element === null ? null : idFrom(element.getAttribute("data-odr-id"));
+  }
+
+  function pageIdOf(page) {
+    return idFrom(page.getAttribute("data-odr-page"));
   }
 
   /// The run @p node sits in, or null where it sits outside every run. A
@@ -169,12 +180,327 @@
   }
 
   /// Puts @p step on the log without applying it: the page shows it already.
+  /// A connected page sends its ops at once.
   function record(step) {
     step.gesture = gesture;
     done.push(step);
     undone.length = 0;
+    remember(odr.editing.submit(step.ops), step.ops, function () {
+      step.revert();
+      done.splice(done.lastIndexOf(step), 1);
+    });
     odr.editing.changed();
+    markFrames(selectedPage());
     return step;
+  }
+
+  // ------------------------------------------------------------- streaming
+
+  // what this page sent and the session has not answered yet, oldest first,
+  // each with how to take it back should the session refuse it: `takeBack`
+  // puts the page back, until another participant's edit lands after it;
+  // then `inverse`, the ops that take it back, rewritten past that edit,
+  // null where one of them has none
+  var sent = [];
+
+  /// Keeps how to take back @p ops, which went out in @p transaction;
+  /// nothing where the page is not connected.
+  function remember(transaction, ops, takeBack) {
+    if (transaction !== null) {
+      var inverse = [];
+      for (var i = ops.length - 1; i >= 0 && inverse !== null; --i) {
+        var op = invertOp(ops[i]);
+        inverse = op === null ? null : inverse.concat([op]);
+      }
+      sent.push({ transaction: transaction, takeBack: takeBack, inverse: inverse });
+    }
+  }
+
+  // the run a merge's paragraph ended with, which its inverse splits after
+  var merges = new WeakMap();
+
+  /// The op that takes @p op back, null for one that has none. See
+  /// `docs/design/document-editing.md`.
+  function invertOp(op) {
+    switch (op.op) {
+      case "setText":
+        return { op: "setText", id: op.id, from: op.text, text: op.from };
+      case "insertText":
+        return { op: "deleteText", id: op.id, offset: op.offset, text: op.text };
+      case "deleteText":
+        return { op: "insertText", id: op.id, offset: op.offset, text: op.text };
+      case "insertRun":
+      case "insertParagraph":
+      case "insertTextBox":
+      case "restoreElement":
+        return { op: "removeElement", id: op.id };
+      case "removeElement":
+        return { op: "restoreElement", id: op.id };
+      case "insertSlide":
+        return { op: "removeSlide", page: op.id };
+      case "removeSlide":
+        return { op: "restoreElement", id: op.page };
+      case "moveSlide":
+        return { op: "moveSlide", page: op.page, from: op.index, index: op.from };
+      case "splitParagraph": {
+        var merge = { op: "mergeParagraph", paragraph: op.paragraph, next: op.id };
+        merges.set(merge, op.after === undefined ? null : op.after);
+        return merge;
+      }
+      case "mergeParagraph": {
+        var split = { op: "splitParagraph", paragraph: op.paragraph, id: op.next };
+        var after = merges.get(op);
+        if (after !== undefined && after !== null) {
+          split.after = after;
+        }
+        return split;
+      }
+      case "setTextStyle":
+      case "setParagraphStyle":
+        return { op: op.op, id: op.id, from: op.style, style: op.from };
+      default:
+        return null;
+    }
+  }
+
+  // what another participant removed, by id, for its restore
+  var removedRemotely = new Map();
+
+  /// The element @p id names in the model, the page or the source a view
+  /// projects; null where there is none.
+  function addressed(id) {
+    var model = viewAdapter() ? odr.documentView.source : root;
+    return model.querySelector('[data-odr-id="' + String(id) + '"]');
+  }
+
+  /// The element @p id names in the model; throws where there is none.
+  function byId(id) {
+    var found = addressed(id);
+    if (found === null) {
+      throw new Error("no element " + id);
+    }
+    return found;
+  }
+
+  /// The step that applies another participant's @p op to this page. Throws
+  /// if the page lacks an element the op names.
+  function remoteStep(op) {
+    switch (op.op) {
+      case "setText":
+        return setRunText(checkedRun(op.id, 0, op.from, op.from), op.text);
+      case "insertText":
+      case "deleteText": {
+        var at = op.offset;
+        var run = checkedRun(
+          op.id,
+          at,
+          op.op === "deleteText" ? op.text : "",
+          null
+        );
+        var text = run.textContent;
+        return setRunText(
+          run,
+          op.op === "insertText"
+            ? text.slice(0, at) + op.text + text.slice(at)
+            : text.slice(0, at) + text.slice(at + op.text.length)
+        );
+      }
+      case "insertRun":
+        if (op.parent !== undefined) {
+          return appendRun(byId(op.parent), op.text, op.id);
+        }
+        return op.after !== undefined
+          ? insertRun(byId(op.after), "after", op.text, op.id)
+          : insertRun(byId(op.before), "before", op.text, op.id);
+      case "removeElement": {
+        var element = byId(op.id);
+        var removal = removeElement(element);
+        return {
+          ops: removal.ops,
+          apply: function () {
+            removal.apply();
+            removedRemotely.set(String(op.id), element);
+          },
+          revert: function () {
+            removedRemotely.delete(String(op.id));
+            removal.revert();
+          },
+        };
+      }
+      case "restoreElement":
+        return restoreStep(op.id);
+      case "insertParagraph":
+        return insertParagraph(byId(op.after), op.id);
+      case "splitParagraph": {
+        var paragraph = byId(op.paragraph);
+        var after = op.after === undefined ? null : byId(op.after);
+        var back = removedRemotely.get(String(op.id));
+        var split = splitParagraph(paragraph, after, op.id);
+        if (back === undefined) {
+          return split;
+        }
+        // the paragraph a merge took returns as it was, not as a copy
+        var shell = [];
+        var tail = null;
+        return {
+          ops: split.ops,
+          apply: function () {
+            split.apply();
+            tail = split.tail;
+            tail.parentNode.insertBefore(back, tail);
+            shell = Array.prototype.slice.call(back.childNodes);
+            shell.forEach(function (node) {
+              back.removeChild(node);
+            });
+            while (tail.firstChild !== null) {
+              back.appendChild(tail.firstChild);
+            }
+            tail.parentNode.removeChild(tail);
+            removedRemotely.delete(String(op.id));
+          },
+          revert: function () {
+            back.parentNode.insertBefore(tail, back);
+            while (back.firstChild !== null) {
+              tail.appendChild(back.firstChild);
+            }
+            shell.forEach(function (node) {
+              back.appendChild(node);
+            });
+            back.parentNode.removeChild(back);
+            removedRemotely.set(String(op.id), back);
+            split.revert();
+          },
+        };
+      }
+      case "mergeParagraph": {
+        var merged = byId(op.paragraph);
+        var next = byId(op.next);
+        if (merged.nextElementSibling !== next) {
+          throw new Error("element " + op.next + " does not follow");
+        }
+        var merge = mergeParagraph(merged);
+        return {
+          ops: merge.ops,
+          apply: function () {
+            merge.apply();
+            removedRemotely.set(String(op.next), next);
+          },
+          revert: function () {
+            removedRemotely.delete(String(op.next));
+            merge.revert();
+          },
+        };
+      }
+      case "setTextStyle":
+        return setRunStyle(byId(op.id), op.style);
+      case "setParagraphStyle":
+        return setParagraphStyle(byId(op.id), op.style);
+      default:
+        throw new Error("no view of " + op.op);
+    }
+  }
+
+  /// The run @p id, checked to hold @p expected at @p offset, and to be
+  /// exactly @p whole unless that is null. A page that differs from the
+  /// session must not apply an edit made on text it does not show.
+  function checkedRun(id, offset, expected, whole) {
+    var run = byId(id);
+    var text = run.textContent;
+    if (
+      (whole !== null && text !== whole) ||
+      offset > text.length ||
+      text.slice(offset, offset + expected.length) !== expected
+    ) {
+      throw new Error("run " + id + " does not hold what the op replaces");
+    }
+    return run;
+  }
+
+  /// Puts back what another participant removed, the element @p id names or
+  /// one that holds it.
+  function restoreStep(id) {
+    var key = String(id);
+    var element = removedRemotely.get(key);
+    if (element === undefined) {
+      removedRemotely.forEach(function (candidate, candidateKey) {
+        if (
+          element === undefined &&
+          candidate.querySelector('[data-odr-id="' + key + '"]') !== null
+        ) {
+          element = candidate;
+          key = candidateKey;
+        }
+      });
+    }
+    if (element === undefined || element.odrRemovedFrom === undefined) {
+      throw new Error("no removed element " + id);
+    }
+    var from = element.odrRemovedFrom;
+    return {
+      ops: [],
+      apply: function () {
+        putBack(from.parent, element, from.next);
+        removedRemotely.delete(key);
+      },
+      revert: function () {
+        element.parentNode.removeChild(element);
+        removedRemotely.set(key, element);
+      },
+    };
+  }
+
+  /// Applies another participant's transaction to the page, whole or not at
+  /// all. The page's own undo history ends there.
+  function applyRemote(ops) {
+    dropPending();
+    return withView(function () {
+      var applied = [];
+      try {
+        for (var i = 0; i < ops.length; ++i) {
+          var step = remoteStep(ops[i]);
+          if (step !== null) {
+            step.apply();
+            applied.push(step);
+          }
+        }
+      } catch (error) {
+        for (var j = applied.length - 1; j >= 0; --j) {
+          applied[j].revert();
+        }
+        return false;
+      }
+      done.length = 0;
+      undone.length = 0;
+      markFrames();
+      return true;
+    });
+  }
+
+  /// The ops that take @p steps back, last first; null where one has none.
+  function inverseOf(steps) {
+    var ops = [];
+    for (var i = steps.length - 1; i >= 0; --i) {
+      for (var j = steps[i].ops.length - 1; j >= 0; --j) {
+        var inverse = invertOp(steps[i].ops[j]);
+        if (inverse === null) {
+          return null;
+        }
+        ops.push(inverse);
+      }
+    }
+    return ops;
+  }
+
+  /// The ops that do @p steps again after their inverse, which brings back
+  /// what they created rather than creating it twice.
+  function redoOf(steps) {
+    var ops = [];
+    for (var i = 0; i < steps.length; ++i) {
+      for (var j = 0; j < steps[i].ops.length; ++j) {
+        ops.push(invertOp(invertOp(steps[i].ops[j])));
+      }
+    }
+    return ops;
   }
 
   /// A copy of @p op carrying @p text: folding must not write into the
@@ -239,37 +565,62 @@
     return result;
   }
 
-  function withStyle(op, style) {
-    return { op: op.op, id: op.id, style: merged(op.style, style) };
+  /// @p earlier with @p later's keys written over it: the first value each
+  /// key had, and the last it was given.
+  function withStyle(earlier, later) {
+    return {
+      op: earlier.op,
+      id: earlier.id,
+      from: merged(later.from, earlier.from),
+      style: merged(earlier.style, later.style),
+    };
   }
 
-  /// Folds what a save need not carry: several edits to one run are the text
-  /// it ends at, a run created and typed into is one insert, and two marks on
-  /// one run, or two alignments of one paragraph, are one where the later
-  /// keys win.
+  // what a text op's run held before and after the step that made it, by op
+  var texts = new WeakMap();
+
+  var TEXT_OPS = ["setText", "insertText", "deleteText"];
+
+  /// The text @p op's run held before it, a fold of earlier ones included.
+  function textBefore(op) {
+    return op.op === "setText" ? op.from : texts.get(op).before;
+  }
+
+  /// Folds what a save need not carry: several edits to one run are one
+  /// `setText` from the text it started at to the one it ends at, a run
+  /// created and typed into is one insert, and two marks on one run, or two
+  /// alignments of one paragraph, are one where the later keys win. The
+  /// result is still invertible.
   function coalesce(ops) {
     var result = [];
     for (var i = 0; i < ops.length; ++i) {
       var op = ops[i];
       var at = -1;
-      if (op.op === "setText") {
-        at = foldable(result, op, ["setText", "insertText"], ["setTextStyle"]);
+      if (TEXT_OPS.indexOf(op.op) !== -1) {
+        at = foldable(result, op, ["insertRun"].concat(TEXT_OPS), [
+          "setTextStyle",
+        ]);
         if (at !== -1) {
-          result[at] = withText(result[at], op.text);
+          var after = texts.get(op).after;
+          var earlier = result[at];
+          result[at] =
+            earlier.op === "insertRun"
+              ? withText(earlier, after)
+              : { op: "setText", id: op.id, from: textBefore(earlier), text: after };
           continue;
         }
       }
       if (op.op === "setTextStyle") {
-        at = foldable(result, op, ["setTextStyle"], ["setText"]);
+        at = foldable(result, op, ["setTextStyle"], TEXT_OPS);
         if (at !== -1) {
-          result[at] = withStyle(result[at], op.style);
+          result[at] = withStyle(result[at], op);
           continue;
         }
       }
       if (op.op === "setParagraphStyle") {
         at = foldable(result, op, ["setParagraphStyle"], []);
         if (at !== -1) {
-          result[at] = withStyle(result[at], op.style);
+          result[at] = withStyle(result[at], op);
           continue;
         }
       }
@@ -290,13 +641,51 @@
 
   // -------------------------------------------------------------- mutations
 
+  /// The `deleteText` and `insertText` that turn @p before into @p after in
+  /// run @p id: what lies between the prefix and the suffix the two share.
+  /// Offsets count UTF-16 code units, as a string does here.
+  function textOps(id, before, after) {
+    var start = 0;
+    var limit = Math.min(before.length, after.length);
+    while (start < limit && before[start] === after[start]) {
+      ++start;
+    }
+    var end = 0;
+    while (
+      end < limit - start &&
+      before[before.length - 1 - end] === after[after.length - 1 - end]
+    ) {
+      ++end;
+    }
+    // core refuses an offset inside a surrogate pair
+    if (start > 0 && /[\uDC00-\uDFFF]/.test(before[start])) {
+      --start;
+    }
+    if (end > 0 && /[\uD800-\uDBFF]/.test(before[before.length - end - 1])) {
+      --end;
+    }
+    var ops = [];
+    var deleted = before.slice(start, before.length - end);
+    var inserted = after.slice(start, after.length - end);
+    if (deleted !== "") {
+      ops.push({ op: "deleteText", id: id, offset: start, text: deleted });
+    }
+    if (inserted !== "") {
+      ops.push({ op: "insertText", id: id, offset: start, text: inserted });
+    }
+    ops.forEach(function (op) {
+      texts.set(op, { before: before, after: after });
+    });
+    return ops;
+  }
+
   function setRunText(run, text) {
     var before = run.textContent;
     if (text === before) {
       return null; // an edit that changes nothing is not an operation
     }
     return {
-      ops: [{ op: "setText", id: idOf(run), text: text }],
+      ops: textOps(idOf(run), before, text),
       apply: function () {
         run.textContent = text;
       },
@@ -308,11 +697,13 @@
 
   /// A run beside @p anchor, cloned from it so it lands in the same parent -
   /// which is what gives it the same style on replay.
-  function insertRun(anchor, where, text) {
-    var id = mint();
+  /// @p given is the id another participant created it under; else a fresh
+  /// one. The same holds for every builder that creates.
+  function insertRun(anchor, where, text, given) {
+    var id = given === undefined ? mint() : given;
     var run = shellCopy(anchor, id);
     run.textContent = text;
-    var op = { op: "insertText", text: text, id: id };
+    var op = { op: "insertRun", text: text, id: id };
     op[where] = idOf(anchor);
     return {
       run: run,
@@ -331,14 +722,14 @@
 
   /// The first run of a paragraph that holds none: what a reader types into
   /// after Enter.
-  function appendRun(paragraph, text) {
-    var id = mint();
+  function appendRun(paragraph, text, given) {
+    var id = given === undefined ? mint() : given;
     var run = document.createElement("x-s");
     run.setAttribute("data-odr-id", String(id));
     run.textContent = text;
     return {
       run: run,
-      ops: [{ op: "insertText", parent: idOf(paragraph), text: text, id: id }],
+      ops: [{ op: "insertRun", parent: idOf(paragraph), text: text, id: id }],
       apply: function () {
         // ahead of the line box, which is the paragraph's last child
         paragraph.insertBefore(run, paragraph.lastChild);
@@ -357,12 +748,28 @@
     return {
       ops: [{ op: "removeElement", id: idOf(element) }],
       apply: function () {
+        // where it sat, for a restore another participant sends
+        element.odrRemovedFrom = { parent: parent, next: at };
         parent.removeChild(element);
       },
       revert: function () {
-        parent.insertBefore(element, at);
+        putBack(parent, element, at);
       },
     };
+  }
+
+  /// Puts @p element back into @p parent before @p at, or ahead of the line
+  /// box where @p at went: a merge in the same gesture replaces the box.
+  function putBack(parent, element, at) {
+    if (at !== null && at.parentNode === parent) {
+      parent.insertBefore(element, at);
+      return;
+    }
+    var box = parent.nodeName === "X-P" ? lineBoxOf(parent) : null;
+    parent.insertBefore(element, box);
+    if (parent.nodeName === "X-P") {
+      refreshLineBox(parent);
+    }
   }
 
   /// Whether something other than the line box follows @p node.
@@ -417,8 +824,8 @@
     return op;
   }
 
-  function splitParagraph(paragraph, after) {
-    var id = mint();
+  function splitParagraph(paragraph, after, given) {
+    var id = given === undefined ? mint() : given;
     var undoLog = [];
     var tail = null;
 
@@ -458,8 +865,24 @@
   function mergeParagraph(paragraph) {
     var next = null;
     var undoLog = [];
+    var op = {
+      op: "mergeParagraph",
+      paragraph: idOf(paragraph),
+      next: idOf(paragraph.nextElementSibling),
+    };
+    // its own, not one of a text box it holds
+    var addressed = Array.prototype.filter.call(
+      paragraph.querySelectorAll("[data-odr-id]"),
+      function (element) {
+        return element.parentElement.closest("x-p[data-odr-id]") === paragraph;
+      }
+    );
+    merges.set(
+      op,
+      addressed.length === 0 ? null : idOf(addressed[addressed.length - 1])
+    );
     return {
-      ops: [{ op: "mergeParagraph", paragraph: idOf(paragraph) }],
+      ops: [op],
       apply: function () {
         undoLog = [];
         next = paragraph.nextElementSibling;
@@ -510,8 +933,22 @@
   /// attribute back as it was.
   function setRunStyle(run, style) {
     var before = run.getAttribute("style");
+    var shown = styleOf(run);
+    var from = {};
+    for (var key in style) {
+      if (Object.prototype.hasOwnProperty.call(style, key)) {
+        from[key] = shown[key];
+      }
+    }
+    // the wire has no null colour and no unsized run
+    if (from.color === null) {
+      from.color = "#000000";
+    }
+    if (from.size === null) {
+      from.size = "12pt";
+    }
     return {
-      ops: [{ op: "setTextStyle", id: idOf(run), style: style }],
+      ops: [{ op: "setTextStyle", id: idOf(run), from: from, style: style }],
       apply: function () {
         paint(run, style);
       },
@@ -525,8 +962,11 @@
   /// it; undo puts the attribute back as it was.
   function setParagraphStyle(paragraph, style) {
     var before = paragraph.getAttribute("style");
+    var from = { align: alignOf(paragraph) || "left" };
     return {
-      ops: [{ op: "setParagraphStyle", id: idOf(paragraph), style: style }],
+      ops: [
+        { op: "setParagraphStyle", id: idOf(paragraph), from: from, style: style },
+      ],
       apply: function () {
         paragraph.style.textAlign = style.align;
       },
@@ -536,8 +976,8 @@
     };
   }
 
-  function insertParagraph(after) {
-    var id = mint();
+  function insertParagraph(after, given) {
+    var id = given === undefined ? mint() : given;
     var paragraph = shellCopy(after, id);
     paragraph.appendChild(document.createElement("br"));
     return {
@@ -1062,7 +1502,63 @@
 
   document.addEventListener("selectionchange", function () {
     reportSelection(false);
+    markActiveFrame();
   });
+
+  // ----------------------------------------------------------------- frames
+
+  // On a slide or a drawing page the frame the caret is in, and every empty
+  // one, are marked for `document.css`. A text document's frames are left
+  // alone: its pages may be a projection that watches the source's attributes.
+
+  var activeFrame = null;
+  var activePage = null;
+
+  function markActiveFrame() {
+    var page = odr.editing.isEnabled() ? selectedPage() : null;
+    // a slide or a text box just inserted is entered before it was marked
+    if (page !== activePage) {
+      markFrames(page);
+      activePage = page;
+    }
+    var node = page === null ? null : window.getSelection().anchorNode;
+    var element = node && (node.nodeType === 1 ? node : node.parentElement);
+    var frame = element ? element.closest(".odr-text-frame") : null;
+    if (frame === activeFrame) {
+      return;
+    }
+    if (activeFrame !== null) {
+      activeFrame.classList.remove("odr-text-frame-active");
+    }
+    if (frame !== null) {
+      frame.classList.add("odr-text-frame-active");
+    }
+    activeFrame = frame;
+  }
+
+  // a lazy slide fills after the mode was turned on
+  document.addEventListener("odr-chunk-filled", function (event) {
+    if (odr.editing.isEnabled()) {
+      markFrames(event.target);
+    }
+  });
+
+  /// Marks the empty frames of @p page, or of every page where it is
+  /// undefined; a null page is none.
+  function markFrames(page) {
+    var scopes = page === undefined ? pages() : page === null ? [] : [page];
+    scopes.forEach(function (scope) {
+      scope.querySelectorAll(".odr-text-frame").forEach(function (frame) {
+        var empty = Array.prototype.every.call(
+          frame.querySelectorAll("x-p"),
+          function (paragraph) {
+            return paragraph.textContent === "";
+          }
+        );
+        frame.classList.toggle("odr-text-frame-empty", empty);
+      });
+    });
+  }
 
   // ------------------------------------------------------------------ caret
 
@@ -1622,12 +2118,8 @@
   // Every edit is one of two shapes: a range replaced by some text, or a
   // paragraph split where the caret sits. `text` reads what to put in.
   var replacing = {
-    insertText: function (event) {
-      return event.data === null ? "" : event.data;
-    },
-    insertReplacementText: function (event) {
-      return event.data === null ? "" : event.data;
-    },
+    insertText: odr.editing.insertedText,
+    insertReplacementText: odr.editing.insertedText,
     deleteContent: empty,
     deleteContentBackward: empty,
     deleteContentForward: empty,
@@ -1913,9 +2405,9 @@
     record({
       selectionBefore: before,
       selectionAfter: viewAdapter() ? odr.documentView.capture() : null,
-      ops: changes.map(function (change) {
-        return { op: "setText", id: idOf(change.run), text: change.after };
-      }),
+      ops: changes.reduce(function (ops, change) {
+        return ops.concat(textOps(idOf(change.run), change.before, change.after));
+      }, []),
       apply: function () {
         changes.forEach(function (change) {
           change.run.textContent = change.after;
@@ -2179,7 +2671,7 @@
     return element === null ? null : element.closest("[data-odr-page]");
   }
 
-  /// A clone of @p template: a fresh negative id on each element its
+  /// A clone of @p template: a fresh created id on each element its
   /// @p attributes list, every other id dropped.
   function instantiate(template, attributes) {
     var fragment = template.content.cloneNode(true);
@@ -2333,7 +2825,7 @@
     var next = slide.nextSibling;
     var neighbour = slide.nextElementSibling || slide.previousElementSibling;
     perform({
-      ops: [{ op: "removeSlide", page: Number(slide.getAttribute("data-odr-page")) }],
+      ops: [{ op: "removeSlide", page: pageIdOf(slide) }],
       apply: function () {
         parent.removeChild(slide);
       },
@@ -2386,7 +2878,8 @@
       ops: [
         {
           op: "moveSlide",
-          page: Number(slide.getAttribute("data-odr-page")),
+          page: pageIdOf(slide),
+          from: from,
           index: index,
         },
       ],
@@ -2442,7 +2935,7 @@
       ops: [
         {
           op: "insertTextBox",
-          page: Number(page.getAttribute("data-odr-page")),
+          page: pageIdOf(page),
           x: request.x,
           y: request.y,
           width: request.width,
@@ -2462,16 +2955,289 @@
     return true;
   }
 
+  // --------------------------------------------------------------- presence
+
+  /// The DOM point (@p container, @p offset) as a selection travels:
+  /// `{element, offset}`, a run and an offset into its text, or a paragraph
+  /// that holds none. Null outside both.
+  function addressOf(container, offset) {
+    var view = viewAdapter();
+    if (view) {
+      var point = view.sourceBoundary(view.sourcePoint(container, offset));
+      if (!point) {
+        return null;
+      }
+      container = point[0];
+      offset = point[1];
+    }
+    var place = placeOf(container, offset, "start");
+    if (place === null) {
+      return null;
+    }
+    return place.run !== null
+      ? { element: idOf(place.run), offset: place.offset }
+      : { element: idOf(place.paragraph), offset: 0 };
+  }
+
+  /// The picture or drawing @p range covers whole, with no text beside it;
+  /// null for any other range.
+  function frameOf(range) {
+    var fragment = range.cloneContents();
+    if (fragment.textContent !== "") {
+      return null;
+    }
+    // the edges of the runs and paragraphs around it are cloned too
+    var whole = Array.prototype.filter.call(
+      fragment.querySelectorAll("[data-odr-id]"),
+      function (element) {
+        return element.tagName !== "X-S" && element.tagName !== "X-P";
+      }
+    );
+    if (
+      whole.length === 0 ||
+      !whole.every(function (element) {
+        return whole[0].contains(element);
+      })
+    ) {
+      return null;
+    }
+    var frame = addressed(whole[0].getAttribute("data-odr-id"));
+    return frame !== null && removableWhole(frame) ? frame : null;
+  }
+
+  /// The local selection in the text, or a frame, null for neither.
+  function selectionInText(selection) {
+    if (!selection.isCollapsed) {
+      var view = viewAdapter();
+      var range = view ? view.inputRange(selection.getRangeAt(0)) : selection.getRangeAt(0);
+      var frame = range ? frameOf(range) : null;
+      if (frame !== null) {
+        return { frame: idOf(frame) };
+      }
+    }
+    var anchor = addressOf(selection.anchorNode, selection.anchorOffset);
+    var focus = addressOf(selection.focusNode, selection.focusOffset);
+    return anchor === null || focus === null
+      ? null
+      : { ranges: [{ anchor: anchor, focus: focus }] };
+  }
+
+  /// The local selection as `docs/design/presence.md` decision 2 addresses
+  /// it, with the slide it is on; null where it is in neither text nor a
+  /// slide.
+  function presence() {
+    var selection = window.getSelection();
+    if (selection === null || selection.anchorNode === null) {
+      return null;
+    }
+    var found = selectionInText(selection);
+    var page = selectedPage();
+    if (page === null) {
+      return found;
+    }
+    return Object.assign({ slide: pageIdOf(page) }, found);
+  }
+
+  /// The model's DOM point @p position names, null where the page lacks its
+  /// element. A paragraph stands for the start of its first run.
+  function pointOf(position) {
+    var element = addressed(position.element);
+    if (element === null) {
+      return null;
+    }
+    var offset = position.offset;
+    if (element.tagName === "X-P") {
+      var first = runsOf(element)[0];
+      if (first === undefined) {
+        return [element, 0];
+      }
+      element = first;
+      offset = 0;
+    }
+    var walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    var last = null;
+    while (walker.nextNode()) {
+      var node = walker.currentNode;
+      if (offset <= node.data.length) {
+        return [node, offset];
+      }
+      offset -= node.data.length;
+      last = node;
+    }
+    return last === null ? [element, 0] : [last, last.data.length];
+  }
+
+  /// Where @p position shows: in the pages a view projects, or the model.
+  function shownPoint(position) {
+    var point = pointOf(position);
+    var view = viewAdapter();
+    if (point === null || !view) {
+      return point;
+    }
+    var node = point[0].nodeType === 1 ? point[0] : point[0].parentElement;
+    var owner = node.closest("x-s[data-odr-id], x-p[data-odr-id]");
+    return view.viewPoint({
+      element: owner,
+      offset: view.offsetIn(owner, point[0], point[1]),
+    });
+  }
+
+  function collapsedAt(point) {
+    var range = document.createRange();
+    range.setStart(point[0], point[1]);
+    return range;
+  }
+
+  /// What shows @p id: in the pages a view projects, every piece of it.
+  function shownElements(id) {
+    if (!viewAdapter()) {
+      var element = addressed(id);
+      return element === null ? [] : [element];
+    }
+    return Array.prototype.slice.call(
+      document.querySelectorAll('[data-odr-source-id="' + String(id) + '"]')
+    );
+  }
+
+  /// The ranges, caret and outlined boxes @p selection shows now, for
+  /// `odr.highlight`.
+  function shownSelection(selection) {
+    var ranges = [];
+    var caret = null;
+    if (selection.frame !== undefined) {
+      var shown = shownElements(selection.frame);
+      return {
+        ranges: ranges,
+        caret: caret,
+        boxes: shown,
+        target: shown[0] || addressed(selection.frame),
+      };
+    }
+    if (selection.ranges === undefined) {
+      // on a slide, but in none of its text
+      var slide = document.querySelector('[data-odr-page="' + String(selection.slide) + '"]');
+      return { ranges: ranges, caret: caret, boxes: slide === null ? [] : [slide], target: slide };
+    }
+    selection.ranges.forEach(function (range) {
+      var anchor = shownPoint(range.anchor);
+      var focus = shownPoint(range.focus);
+      if (anchor === null || focus === null) {
+        return;
+      }
+      caret = collapsedAt(focus);
+      var tinted = collapsedAt(anchor);
+      if (tinted.comparePoint(focus[0], focus[1]) < 0) {
+        tinted.setStart(focus[0], focus[1]);
+        tinted.setEnd(anchor[0], anchor[1]);
+      } else {
+        tinted.setEnd(focus[0], focus[1]);
+      }
+      if (!tinted.collapsed) {
+        ranges.push(tinted);
+      }
+    });
+    var last = selection.ranges[selection.ranges.length - 1];
+    var at = last === undefined ? null : pointOf(last.focus);
+    if (caret === null && at !== null && viewAdapter()) {
+      // a view lays its pages out from the start, so what it has not is below
+      return { ranges: ranges, caret: caret, away: "bottom" };
+    }
+    var target = at === null ? null : at[0].nodeType === 1 ? at[0] : at[0].parentElement;
+    return { ranges: ranges, caret: caret, target: target };
+  }
+
+  /// Whether position @p pair[0] comes before @p pair[1] in the text.
+  function precedes(pair) {
+    var first = pointOf(pair[0]);
+    var second = pointOf(pair[1]);
+    return (
+      first !== null &&
+      second !== null &&
+      collapsedAt(first).comparePoint(second[0], second[1]) >= 0
+    );
+  }
+
   odr.editing.attach({
     enable: function () {
       root.setAttribute("contenteditable", "true");
+      markFrames();
+      markActiveFrame();
     },
     disable: function () {
       finishComposition();
       dropPending();
       root.removeAttribute("contenteditable");
+      markActiveFrame();
     },
     operations: operations,
+    connect: function (id) {
+      client = id;
+      sent = [];
+    },
+    applyRemote: applyRemote,
+    presence: presence,
+    precedes: precedes,
+    resolveSelection: shownSelection,
+    /// Records what an open composition wrote, so it is a step of its own
+    /// before the page takes an answer or another participant's edit.
+    settle: function () {
+      finishComposition();
+      recordWritten();
+    },
+    disconnect: function () {
+      sent = [];
+    },
+    acknowledged: function (transaction) {
+      sent = sent.filter(function (entry) {
+        return entry.transaction > transaction;
+      });
+    },
+    /// One take-back for what @p event's transaction sent, its inverse
+    /// rewritten past the ops another participant's edit ran as after it.
+    rebase: function (event) {
+      var inverse = [];
+      var at = -1;
+      for (var i = sent.length - 1; i >= 0; --i) {
+        if (sent[i].transaction === event.transaction) {
+          inverse =
+            inverse === null || sent[i].inverse === null
+              ? null
+              : inverse.concat(sent[i].inverse);
+          sent.splice(i, 1);
+          at = i;
+        }
+      }
+      if (at === -1) {
+        return;
+      }
+      if (inverse !== null) {
+        var moved = event.transform(inverse, event.ops, true);
+        inverse = moved === null || moved.conflict ? null : moved.ops;
+      }
+      sent.splice(at, 0, {
+        transaction: event.transaction,
+        takeBack: null,
+        inverse: inverse,
+      });
+    },
+    /// Takes back what the refused @p transactions sent, newest first.
+    /// False where one has no inverse past another participant's edit.
+    rollback: function (transactions) {
+      dropPending();
+      var taken = true;
+      for (var i = sent.length - 1; i >= 0; --i) {
+        if (transactions.indexOf(sent[i].transaction) !== -1) {
+          if (sent[i].takeBack !== null) {
+            sent[i].takeBack();
+          } else if (sent[i].inverse === null || !applyRemote(sent[i].inverse)) {
+            taken = false;
+          }
+          sent.splice(i, 1);
+        }
+      }
+      markFrames();
+      return taken;
+    },
     insertSlide: insertSlide,
     insertTextBox: insertTextBox,
     removeSlide: removeSlide,
@@ -2504,14 +3270,31 @@
           return false;
         }
         var taken = done[done.length - 1].gesture;
+        var steps = [];
+        for (var at = done.length - 1; at >= 0 && done[at].gesture === taken; --at) {
+          steps.unshift(done[at]);
+        }
+        var inverse = odr.editing.isConnected() ? inverseOf(steps) : [];
+        if (inverse === null) {
+          odr.editing.refuse("unsupportedEdit", null);
+          return false;
+        }
         while (done.length > 0 && done[done.length - 1].gesture === taken) {
           var step = done.pop();
           step.revert();
           undone.push(step);
         }
+        remember(odr.editing.submit(inverse), inverse, function () {
+          for (var i = 0; i < steps.length; ++i) {
+            steps[i].apply();
+            undone.splice(undone.lastIndexOf(steps[i]), 1);
+            done.push(steps[i]);
+          }
+        });
         var view = viewAdapter();
         if (view) view.restore(step.selectionBefore);
         odr.editing.changed();
+        markFrames();
         return true;
       });
     },
@@ -2523,14 +3306,25 @@
           return false;
         }
         var given = undone[undone.length - 1].gesture;
+        var steps = [];
         while (undone.length > 0 && undone[undone.length - 1].gesture === given) {
           var step = undone.pop();
           step.apply();
           done.push(step);
+          steps.push(step);
         }
+        var again = redoOf(steps);
+        remember(odr.editing.submit(again), again, function () {
+          for (var i = steps.length - 1; i >= 0; --i) {
+            steps[i].revert();
+            done.splice(done.lastIndexOf(steps[i]), 1);
+            undone.push(steps[i]);
+          }
+        });
         var view = viewAdapter();
         if (view) view.restore(step.selectionAfter);
         odr.editing.changed();
+        markFrames();
         return true;
       });
     },

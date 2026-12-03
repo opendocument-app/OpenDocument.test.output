@@ -11,6 +11,10 @@
     this.textBody = textBody;
     this.past = [];
     this.future = [];
+    // what this page sent and the session has not answered yet, oldest
+    // first, each with how to take it back: `takeBack` until another
+    // participant's edit lands after it, then `inverse`, rewritten past it
+    this.sent = [];
 
     var self = this;
 
@@ -28,6 +32,17 @@
         self.redo();
       } else if (event.inputType === "insertText") {
         self.insertTextAction(event.data);
+      } else if (event.inputType === "insertReplacementText") {
+        // a picked suggestion, over the word it replaces
+        var target = event.getTargetRanges()[0];
+        if (target !== undefined) {
+          var range = document.createRange();
+          range.setStart(target.startContainer, target.startOffset);
+          range.setEnd(target.endContainer, target.endOffset);
+          window.getSelection().removeAllRanges();
+          window.getSelection().addRange(range);
+        }
+        self.insertTextAction(odr.editing.insertedText(event));
       } else if (event.inputType === "insertParagraph") {
         self.insertTextAction("\n");
       } else if (event.inputType === "deleteContentBackward") {
@@ -297,8 +312,13 @@
   };
 
   TextEditor.prototype.pushChange = function (change) {
+    var self = this;
     this.past.push(change);
     this.future = [];
+    this.send(change, function () {
+      self.doChange(self.invertChange(change));
+      self.past.splice(self.past.lastIndexOf(change), 1);
+    });
     odr.editing.changed();
   };
 
@@ -306,9 +326,15 @@
     if (this.past.length === 0) {
       return false;
     }
+    var self = this;
     var change = this.past.pop();
     this.future.push(change);
     this.doChange(this.invertChange(change));
+    this.send(this.invertChange(change), function () {
+      self.doChange(change);
+      self.future.splice(self.future.lastIndexOf(change), 1);
+      self.past.push(change);
+    });
     odr.editing.changed();
     return true;
   };
@@ -317,12 +343,191 @@
     if (this.future.length === 0) {
       return false;
     }
+    var self = this;
     var change = this.future.pop();
     this.past.push(change);
     this.doChange(change);
+    this.send(change, function () {
+      self.doChange(self.invertChange(change));
+      self.past.splice(self.past.lastIndexOf(change), 1);
+      self.future.push(change);
+    });
     odr.editing.changed();
     return true;
   };
+
+  // ------------------------------------------------------------- streaming
+
+  /// Where @p position falls in the whole text, a line break counting one,
+  /// in UTF-16 code units as the ops count.
+  TextEditor.prototype.offsetOf = function (position) {
+    var offset = position.offset;
+    var line = this.getLine(0);
+    for (var lineNr = 0; lineNr < position.line; ++lineNr) {
+      offset += this.getLineText(line).length + 1;
+      line = this.nextLine(line);
+    }
+    return offset;
+  };
+
+  /// The position @p offset of the whole text falls at; null past its end.
+  TextEditor.prototype.positionAt = function (offset) {
+    var lineNr = 0;
+    for (var line = this.getLine(0); line !== null; line = this.nextLine(line)) {
+      var length = this.getLineText(line).length;
+      if (offset <= length) {
+        return { line: lineNr, offset: offset };
+      }
+      offset -= length + 1;
+      ++lineNr;
+    }
+    return null;
+  };
+
+  /// The DOM point at @p offset into the whole text, null past its end.
+  TextEditor.prototype.pointAt = function (offset) {
+    var position = this.positionAt(offset);
+    if (position === null) {
+      return null;
+    }
+    var line = this.getLine(position.line);
+    var left = position.offset;
+    var walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (left <= walker.currentNode.data.length) {
+        return [walker.currentNode, left];
+      }
+      left -= walker.currentNode.data.length;
+    }
+    return [line, 0];
+  };
+
+  /// The local selection as offsets into the whole text, null outside it.
+  TextEditor.prototype.presence = function () {
+    var selection = window.getSelection();
+    if (
+      selection === null ||
+      selection.anchorNode === null ||
+      !this.textBody.contains(selection.anchorNode) ||
+      !this.textBody.contains(selection.focusNode)
+    ) {
+      return null;
+    }
+    var anchor = this.getPosition(selection.anchorNode, selection.anchorOffset);
+    var focus = this.getPosition(selection.focusNode, selection.focusOffset);
+    if (anchor.line === -1 || focus.line === -1) {
+      return null;
+    }
+    return {
+      ranges: [
+        { anchor: { offset: this.offsetOf(anchor) }, focus: { offset: this.offsetOf(focus) } },
+      ],
+    };
+  };
+
+  /// Where @p selection shows now, for `odr.highlight`.
+  TextEditor.prototype.shownSelection = function (selection) {
+    var ranges = [];
+    var caret = null;
+    var self = this;
+    selection.ranges.forEach(function (range) {
+      var from = Math.min(range.anchor.offset, range.focus.offset);
+      var to = Math.max(range.anchor.offset, range.focus.offset);
+      var start = self.pointAt(from);
+      var end = self.pointAt(to);
+      var focus = self.pointAt(range.focus.offset);
+      if (start === null || end === null) {
+        return;
+      }
+      caret = document.createRange();
+      caret.setStart(focus[0], focus[1]);
+      if (from < to) {
+        var tinted = document.createRange();
+        tinted.setStart(start[0], start[1]);
+        tinted.setEnd(end[0], end[1]);
+        ranges.push(tinted);
+      }
+    });
+    var last = selection.ranges[selection.ranges.length - 1];
+    var at = last === undefined ? null : this.positionAt(last.focus.offset);
+    return { ranges: ranges, caret: caret, target: at === null ? null : this.getLine(at.line) };
+  };
+
+  /// The op @p change is on the wire.
+  TextEditor.prototype.opOf = function (change) {
+    return {
+      op: change.type === "insertText" ? "insertText" : "deleteText",
+      offset: this.offsetOf(change.position),
+      text: change.text,
+    };
+  };
+
+  /// Sends @p change while connected, with how to take it back.
+  TextEditor.prototype.send = function (change, takeBack) {
+    var op = this.opOf(change);
+    var transaction = odr.editing.submit([op]);
+    if (transaction !== null) {
+      this.sent.push({
+        transaction: transaction,
+        takeBack: takeBack,
+        inverse: [invertOp(op)],
+      });
+    }
+  };
+
+  /// Applies another participant's @p ops, whole or not at all, keeping the
+  /// caret where its text went. The page's own undo history ends there.
+  TextEditor.prototype.applyOps = function (ops) {
+    var selection = window.getSelection();
+    var caret = null;
+    if (selection.rangeCount === 1 && this.textBody.contains(selection.anchorNode)) {
+      var at = this.getPosition(selection.anchorNode, selection.anchorOffset);
+      caret = at.line === -1 ? null : this.offsetOf(at);
+    }
+    var applied = [];
+    for (var i = 0; i < ops.length; ++i) {
+      var op = ops[i];
+      var position = this.positionAt(op.offset);
+      var change = { type: op.op === "insertText" ? "insertText" : "removeText", text: op.text, position: position };
+      if (
+        position === null ||
+        (op.op !== "insertText" && op.op !== "deleteText") ||
+        (op.op === "deleteText" &&
+          this.getText(position, this.movePosition(position, op.text.length)) !== op.text)
+      ) {
+        for (var j = applied.length - 1; j >= 0; --j) {
+          this.doChange(this.invertChange(applied[j]));
+        }
+        return false;
+      }
+      this.doChange(change);
+      applied.push(change);
+      if (caret !== null && op.offset < caret) {
+        caret =
+          op.op === "insertText"
+            ? caret + op.text.length
+            : Math.max(op.offset, caret - op.text.length);
+      }
+    }
+    this.past = [];
+    this.future = [];
+    if (caret !== null) {
+      var restored = this.positionAt(caret);
+      if (restored !== null && this.getLine(restored.line).firstChild !== null) {
+        this.placeCursorAt(restored);
+      }
+    }
+    odr.editing.changed();
+    return true;
+  };
+
+  function invertOp(op) {
+    return {
+      op: op.op === "insertText" ? "deleteText" : "insertText",
+      offset: op.offset,
+      text: op.text,
+    };
+  }
 
   /// The file's whole text, which for a plain file is its whole document.
   TextEditor.prototype.text = function () {
@@ -410,9 +615,15 @@
     return;
   }
   var editor = new TextEditor(textBody);
+  // the text the file holds, which `setContent` replaces: read when editing
+  // starts, and again at every save
+  var base = null;
 
   odr.editing.attach({
     enable: function () {
+      if (base === null) {
+        base = editor.text();
+      }
       textBody.setAttribute("contenteditable", "true");
     },
     disable: function () {
@@ -423,7 +634,7 @@
       if (editor.past.length === 0) {
         return [];
       }
-      return [{ op: "setContent", text: editor.text() }];
+      return [{ op: "setContent", from: base, text: editor.text() }];
     },
     canUndo: function () {
       return editor.past.length > 0;
@@ -438,8 +649,68 @@
       return editor.redo();
     },
     committed: function () {
+      base = editor.text();
       editor.past = [];
       editor.future = [];
+    },
+    connect: function () {
+      editor.sent = [];
+    },
+    disconnect: function () {
+      editor.sent = [];
+    },
+    acknowledged: function (transaction) {
+      editor.sent = editor.sent.filter(function (entry) {
+        return entry.transaction > transaction;
+      });
+    },
+    applyRemote: function (ops) {
+      return editor.applyOps(ops);
+    },
+    presence: function () {
+      return editor.presence();
+    },
+    resolveSelection: function (selection) {
+      return editor.shownSelection(selection);
+    },
+    /// The take-back of @p event's transaction, its inverse rewritten past
+    /// the ops another participant's edit ran as after it.
+    rebase: function (event) {
+      var inverse = [];
+      var at = -1;
+      for (var i = editor.sent.length - 1; i >= 0; --i) {
+        if (editor.sent[i].transaction === event.transaction) {
+          inverse = inverse.concat(editor.sent[i].inverse);
+          editor.sent.splice(i, 1);
+          at = i;
+        }
+      }
+      if (at === -1) {
+        return;
+      }
+      var moved = event.transform(inverse, event.ops, true);
+      editor.sent.splice(at, 0, {
+        transaction: event.transaction,
+        takeBack: null,
+        inverse: moved === null || moved.conflict ? null : moved.ops,
+      });
+    },
+    /// Takes back what the refused @p transactions sent, newest first.
+    rollback: function (transactions) {
+      var taken = true;
+      for (var i = editor.sent.length - 1; i >= 0; --i) {
+        var entry = editor.sent[i];
+        if (transactions.indexOf(entry.transaction) !== -1) {
+          editor.sent.splice(i, 1);
+          if (entry.takeBack !== null) {
+            entry.takeBack();
+          } else if (entry.inverse === null || !editor.applyOps(entry.inverse)) {
+            taken = false;
+          }
+        }
+      }
+      odr.editing.changed();
+      return taken;
     },
   });
 })();

@@ -17,7 +17,7 @@
 <body class="odr-body odr-background" data-odr-editable="true" data-odr-editing-scope="document" data-odr-keyboard="navigation shortcuts">
 	<div class="odr-pages">
 		<div class="odr-page-outer odr-page" style="width:28cm;height:21cm;" data-odr-page="2">
-			<div style="display:block;position:absolute;left:1.4cm;top:0.837cm;width:25.199cm;height:3.506cm;stroke:none;fill:rgba(0,0,0,0);display:flex;justify-content:center;flex-direction:column;" data-odr-id="3">
+			<div class="odr-text-frame" style="display:block;position:absolute;left:1.4cm;top:0.837cm;width:25.199cm;height:3.506cm;stroke:none;fill:rgba(0,0,0,0);display:flex;justify-content:center;flex-direction:column;" data-odr-id="3">
 				<x-p style="display:block;text-align:center;font-family:'Arial',sans-serif;font-size:44pt;" data-odr-id="5"><x-s style="font-family:'Arial',sans-serif;font-size:44pt;font-weight:normal;font-style:normal;text-shadow:none;" data-odr-id="6">OpenDocument Reader</x-s><br><x-s style="font-family:'Arial',sans-serif;font-size:44pt;font-weight:normal;font-style:normal;text-shadow:none;"></x-s><x-s style="font-family:'Arial',sans-serif;font-size:44pt;font-weight:normal;font-style:normal;text-shadow:none;" data-odr-id="8">loves Chromecast</x-s><wbr></x-p>
 			</div>
 			<div style="display:block;position:absolute;left:7.909cm;top:4.913cm;width:12.179cm;height:12.179cm;stroke-width:1px;stroke:none;fill:rgba(114,159,207,0);display:flex;justify-content:center;flex-direction:column;" data-odr-id="9">
@@ -25,10 +25,13 @@
 			</div>
 		</div>
 	</div>
+	<script type="text/javascript" src="../../../resources/blocks.js"></script>
 	<script type="text/javascript" src="../../../resources/search.js"></script>
+	<script type="text/javascript" src="../../../resources/read-aloud.js"></script>
 	<script>
 window.odr = window.odr || {};
 window.odr.errorCodes = {
+  "EditConflict": 55,
   "newLine": 1001,
   "formula": 1002,
   "rich": 1003,
@@ -46,6 +49,7 @@ window.odr.errorCodes = {
 
 	</script>
 	<script type="text/javascript" src="../../../resources/editing.js"></script>
+	<script type="text/javascript" src="../../../resources/highlight.js"></script>
 	<script type="text/javascript" src="../../../resources/document.js"></script>
 	<script type="text/javascript" src="../../../resources/viewport.js"></script>
 </body>
