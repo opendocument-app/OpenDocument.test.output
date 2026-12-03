@@ -104,7 +104,8 @@
           flow.appendChild(n);
         });
       });
-    original.replaceChildren(flow);
+    original.textContent = "";
+    original.appendChild(flow);
     wasColumn = false;
     wasBackdrop = false;
   }
@@ -394,7 +395,7 @@
     pages = [];
     current = null;
     oversized = 0;
-    pending.replaceChildren();
+    pending.textContent = "";
     column.style.removeProperty("min-height");
     queue.forEach(function (item) {
       item.views = [];
