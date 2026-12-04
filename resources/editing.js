@@ -600,9 +600,63 @@
         : "document";
     },
 
-    /// Registers an editor; only `operations` is required.
+    /// Registers an editor; only `operations` is required. Its `supports` says
+    /// which of its gestures this page has no use for.
     attach: function (editor) {
       editors.push(editor);
+      if (editing && typeof editor.enable === "function") {
+        editor.enable();
+      }
+    },
+
+    /// The text, highlight and fill colours the document states, as `#rrggbb`,
+    /// also where the page shows others in dark mode.
+    documentColors: function () {
+      var colors = new Set();
+      function read(style) {
+        [style.color, style.backgroundColor, style.fill].forEach(function (value) {
+          var rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(value);
+          if (rgb !== null) {
+            colors.add(
+              "#" +
+                rgb
+                  .slice(1)
+                  .map(function (part) {
+                    return ("0" + Number(part).toString(16)).slice(-2);
+                  })
+                  .join("")
+            );
+          }
+        });
+      }
+      body
+        .querySelectorAll("[style]:not(.odr-sheet-editor)")
+        .forEach(function (element) {
+          read(element.style);
+        });
+      // a sheet's cell styles, which `StyleRegistry` writes as `.c0.c0.c0`
+      document.querySelectorAll("style").forEach(function (element) {
+        Array.prototype.forEach.call(element.sheet.cssRules, function (rule) {
+          if (/^(\.\w+)\1\1$/.test(rule.selectorText || "")) {
+            read(rule.style);
+          }
+        });
+      });
+      return Array.from(colors);
+    },
+
+    /// Whether this page takes @p gesture, the name of a call below, such as
+    /// `"format"` or `"insertTextBox"`. What is selected can still refuse it.
+    supports: function (gesture) {
+      if (!editable) {
+        return false;
+      }
+      for (var i = editors.length - 1; i >= 0; --i) {
+        if (typeof editors[i][gesture] === "function") {
+          return !editors[i].supports || editors[i].supports(gesture);
+        }
+      }
+      return false;
     },
 
     /// Formats the selection; false if refused. Text accepts `bold`, `italic`,
@@ -644,22 +698,54 @@
       return delegate("insertSlide", request || {});
     },
 
-    /// Inserts a text box on the `page`-th page, else the selected one; `x`,
-    /// `y`, `width`, `height` in cm, mm, in, pt, pc or px. False where refused.
+    /// Inserts a text box on the `page`-th page, else the selected one, else
+    /// the current one; `x`, `y`, `width`, `height` in cm, mm, in, pt, pc or
+    /// px, or none of them for the middle of the page. False where refused.
     insertTextBox: function (request) {
       return delegate("insertTextBox", request || {});
     },
 
-    /// Removes the `page`-th slide, else the selected one. False where
-    /// refused.
+    /// Removes the `page`-th slide, else the selected one, else the current
+    /// one. False where refused.
     removeSlide: function (request) {
       return delegate("removeSlide", request || {});
     },
 
-    /// Puts the `page`-th slide, else the selected one, at `index` among the
-    /// slides, counted after the move. False where refused.
+    /// Puts the `page`-th slide, else the selected one, else the current one,
+    /// at `index` among the slides, counted after the move. False where
+    /// refused.
     moveSlide: function (request) {
       return delegate("moveSlide", request || {});
+    },
+
+    /// The names of the workbook's sheets, in order; empty where the page does
+    /// not hold them all.
+    sheetNames: function () {
+      return document.querySelector("template.odr-sheet-template") === null
+        ? []
+        : Array.prototype.map.call(
+            document.querySelectorAll(".odr-sheet"),
+            function (sheet) {
+              return sheet.getAttribute("data-odr-sheet-name");
+            }
+          );
+    },
+
+    /// Inserts an empty sheet at `index`, else after the one shown, named
+    /// `name`, else by its number. False where refused.
+    insertSheet: function (request) {
+      return delegate("insertSheet", request || {});
+    },
+
+    /// Removes the `sheet`-th sheet, else the one shown. False where refused.
+    removeSheet: function (request) {
+      return delegate("removeSheet", request || {});
+    },
+
+    /// Puts the `sheet`-th sheet, else the one shown, at `index` among the
+    /// sheets, counted after the move. False where refused.
+    moveSheet: function (request) {
+      return delegate("moveSheet", request || {});
     },
 
     /// Removes the rows the selection spans. False where refused.
