@@ -61,8 +61,8 @@
 
   // ids for the elements this page creates, `<client>:<n>`; the render wrote
   // numbers, and replay tells the two apart by the type. A page that is not
-  // connected is client 0.
-  var client = 0;
+  // connected draws its client, as the document remembers every id it created.
+  var client = Math.floor(Math.random() * 0x7fffffff);
   var lastMinted = 0;
 
   function mint() {
@@ -116,27 +116,64 @@
   }
 
   /// The runs of @p paragraph, in document order - one under a span or a link
-  /// counts as the paragraph's.
+  /// counts as the paragraph's, one of a comment or text box it holds not.
   function runsOf(paragraph) {
-    return Array.prototype.slice.call(
-      paragraph.querySelectorAll("x-s[data-odr-id]")
+    return Array.prototype.filter.call(
+      paragraph.querySelectorAll("x-s[data-odr-id]"),
+      function (run) {
+        return paragraphOf(run) === paragraph;
+      }
     );
   }
 
   // ------------------------------------------------------------------- page
 
-  /// The `<br>` or `<wbr>` @p paragraph ends with, or null. A line break in
-  /// the middle of one is a `<br>` too, so only the last child counts.
+  /// Whether @p node is a line box: a `<br>` or `<wbr>` without an address,
+  /// which a line break carries.
+  function isLineBox(node) {
+    return (
+      (node.nodeName === "BR" || node.nodeName === "WBR") &&
+      !node.hasAttribute("data-odr-id")
+    );
+  }
+
+  /// The line box @p paragraph ends with, or null.
   function lineBoxOf(paragraph) {
     var last = paragraph.lastChild;
-    return last !== null && (last.nodeName === "BR" || last.nodeName === "WBR")
+    return last !== null && isLineBox(last) ? last : null;
+  }
+
+  /// The line breaks of @p paragraph, not of a text box it holds.
+  function breaksOf(paragraph) {
+    return Array.prototype.filter.call(
+      paragraph.querySelectorAll("br[data-odr-id]"),
+      function (lineBreak) {
+        return paragraphOf(lineBreak) === paragraph;
+      }
+    );
+  }
+
+  /// The last line break of @p paragraph where nothing a reader sees follows
+  /// it, else null.
+  function trailingBreakOf(paragraph) {
+    var breaks = breaksOf(paragraph);
+    if (breaks.length === 0) {
+      return null;
+    }
+    var last = breaks[breaks.length - 1];
+    var tail = document.createRange();
+    tail.setStartAfter(last);
+    tail.setEnd(paragraph, paragraph.childNodes.length);
+    var fragment = tail.cloneContents();
+    return fragment.textContent === "" &&
+      fragment.querySelector("[data-odr-id],img," + FIELD) === null
       ? last
       : null;
   }
 
-  /// The renderer ends a paragraph with `<br>` where it holds nothing and
-  /// `<wbr>` where it holds something; keeping to that makes an edited page
-  /// look like a freshly rendered one.
+  /// The renderer ends a paragraph with `<br>` where its last line holds
+  /// nothing and `<wbr>` where it holds something; keeping to that makes an
+  /// edited page look like a freshly rendered one.
   function refreshLineBox(paragraph) {
     var box;
     while ((box = lineBoxOf(paragraph)) !== null) {
@@ -145,7 +182,8 @@
     // a picture is content the same way text is, as the renderer has it
     var holds =
       paragraph.textContent !== "" || paragraph.firstElementChild !== null;
-    paragraph.appendChild(document.createElement(holds ? "wbr" : "br"));
+    var blank = !holds || trailingBreakOf(paragraph) !== null;
+    paragraph.appendChild(document.createElement(blank ? "br" : "wbr"));
   }
 
   /// A copy of @p element carrying what it looks like and none of what it
@@ -159,6 +197,912 @@
       copy.setAttribute("data-odr-id", String(id));
     }
     return copy;
+  }
+
+  // ------------------------------------------------------------------ lists
+
+  /// Whether @p element is a list or a list item, the edges a merge reaches
+  /// across.
+  function isListBox(element) {
+    return (
+      element !== null &&
+      element.nodeName === "DIV" &&
+      (element.classList.contains("odr-list") ||
+        element.classList.contains("odr-list-item"))
+    );
+  }
+
+  /// The paragraph a merge into @p paragraph takes, as the core finds it: the
+  /// next sibling, or past the ends of the lists and items around them.
+  function paragraphAfter(paragraph) {
+    var at = paragraph;
+    while (at.nextElementSibling === null) {
+      at = at.parentElement;
+      if (!isListBox(at)) {
+        return null;
+      }
+    }
+    var next = at.nextElementSibling;
+    while (isListBox(next)) {
+      next = next.firstElementChild;
+    }
+    return next !== null && next.tagName === "X-P" ? next : null;
+  }
+
+  /// The paragraph whose `paragraphAfter` @p paragraph is.
+  function paragraphBefore(paragraph) {
+    var at = paragraph;
+    while (at.previousElementSibling === null) {
+      at = at.parentElement;
+      if (!isListBox(at)) {
+        return null;
+      }
+    }
+    var previous = at.previousElementSibling;
+    while (isListBox(previous)) {
+      previous = previous.lastElementChild;
+    }
+    return previous !== null && previous.tagName === "X-P" ? previous : null;
+  }
+
+  /// The item @p paragraph opens, which an edit splits or merges with it;
+  /// null where it opens none or the core keeps its marker.
+  function itemOf(paragraph) {
+    var item = paragraph.parentElement;
+    return item !== null &&
+      item.classList.contains("odr-list-item") &&
+      item.hasAttribute("data-odr-count")
+      ? item
+      : null;
+  }
+
+  var counts = new WeakMap();
+
+  function countOf(item) {
+    if (!counts.has(item)) {
+      counts.set(item, JSON.parse(item.getAttribute("data-odr-count")));
+    }
+    return counts.get(item);
+  }
+
+  /// `format_list_number` of `common/list_numbering.cpp`.
+  function formatNumber(format, number) {
+    var letters = function (base) {
+      var result = "";
+      for (var n = number; n > 0; n = Math.floor((n - 1) / 26)) {
+        result = String.fromCharCode(base + ((n - 1) % 26)) + result;
+      }
+      return result;
+    };
+    var roman = function () {
+      if (number === 0 || number > 3999) {
+        return String(number);
+      }
+      var values = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+      var symbols = "M CM D CD C XC L XL X IX V IV I".split(" ");
+      var result = "";
+      for (var i = 0, n = number; i < values.length; ++i) {
+        for (; n >= values[i]; n -= values[i]) {
+          result += symbols[i];
+        }
+      }
+      return result;
+    };
+    switch (format) {
+      case "decimal":
+        return String(number);
+      case "decimal_zero":
+        return (number < 10 ? "0" : "") + number;
+      case "letter_lower":
+        return letters(97);
+      case "letter_upper":
+        return letters(65);
+      case "roman_lower":
+        return roman().toLowerCase();
+      case "roman_upper":
+        return roman();
+      default:
+        return "";
+    }
+  }
+
+  /// `ListCounter` of `common/list_numbering.cpp`: the counters of one list,
+  /// by level.
+  function Counter() {
+    this.numbers = [];
+    this.formats = [];
+  }
+  Counter.prototype.advance = function (level, definition) {
+    var current = this.numbers[level];
+    this.numbers[level] = current == null ? definition.start : current + 1;
+    this.formats[level] = definition.format;
+    this.numbers.length = level + 1;
+    if (definition.format === "bullet") {
+      return definition.label;
+    }
+    var label = definition.label;
+    var result = "";
+    for (var i = 0; i < label.length; ) {
+      var placeholder = 0;
+      if (i + 1 < label.length) {
+        if (label[i] === "%" && label[i + 1] >= "1" && label[i + 1] <= "9") {
+          placeholder = Number(label[i + 1]);
+        } else if (label[i] === "\u0001") {
+          placeholder = label.charCodeAt(i + 1);
+        }
+      }
+      if (placeholder === 0) {
+        result += label[i++];
+        continue;
+      }
+      if (placeholder - 1 < this.numbers.length) {
+        var number = this.numbers[placeholder - 1];
+        result += formatNumber(
+          this.formats[placeholder - 1] || "decimal",
+          number == null ? 1 : number
+        );
+      }
+      i += 2;
+    }
+    return result;
+  };
+  Counter.prototype.start = function (level, definition) {
+    if (this.numbers[level] == null) {
+      this.numbers[level] = definition.start;
+      this.formats[level] = definition.format;
+    }
+  };
+
+  /// Writes every list marker again, counted as the core counts: an item
+  /// that holds a paragraph of its own advances the counter it names.
+  function renumber() {
+    var counters = {};
+    var items = root.querySelectorAll("div.odr-list-item[data-odr-count]");
+    for (var i = 0; i < items.length; ++i) {
+      var paragraph = items[i].firstElementChild;
+      if (paragraph === null || paragraph.tagName !== "X-P") {
+        continue;
+      }
+      var count = countOf(items[i]);
+      var counter = counters[count.counter];
+      if (counter === undefined) {
+        counter = counters[count.counter] = new Counter();
+      }
+      if (count.restart) {
+        counter.numbers[count.level] = null;
+        counter.numbers.length = count.level + 1;
+      }
+      (count.above || []).forEach(function (level, at) {
+        counter.start(at, level);
+      });
+      var text = counter.advance(count.level, count);
+      var marker = paragraph.querySelector(":scope > x-s.odr-list-marker");
+      if (marker !== null) {
+        marker.textContent = text + "\t";
+      }
+    }
+  }
+
+  /// Puts @p tail, cut from @p paragraph, into an item of its own after the
+  /// one @p paragraph opens, with what followed it there; answers how to
+  /// take that back.
+  function splitItem(paragraph, tail) {
+    var item = itemOf(paragraph);
+    if (item === null) {
+      return null;
+    }
+    var copy = shellCopy(item, null);
+    var count = Object.assign({}, countOf(item));
+    delete count.restart;
+    copy.setAttribute("data-odr-count", JSON.stringify(count));
+    item.parentNode.insertBefore(copy, item.nextSibling);
+    var moved = [];
+    for (var node = tail; node !== null; ) {
+      var next = node.nextSibling;
+      moved.push(node);
+      copy.appendChild(node);
+      node = next;
+    }
+    var marker = paragraph.querySelector(":scope > x-s.odr-list-marker");
+    if (marker !== null) {
+      tail.insertBefore(marker.cloneNode(true), tail.firstChild);
+    }
+    renumber();
+    return function () {
+      if (marker !== null) {
+        tail.removeChild(tail.firstChild);
+      }
+      moved.forEach(function (node) {
+        item.appendChild(node);
+      });
+      copy.parentNode.removeChild(copy);
+      renumber();
+    };
+  }
+
+  // ----------------------------------------------------------- list changes
+
+  function isList(element) {
+    return isListBox(element) && element.classList.contains("odr-list");
+  }
+
+  function isItem(element) {
+    return isListBox(element) && element.classList.contains("odr-list-item");
+  }
+
+  function isOrdered(format) {
+    return format !== "bullet" && format !== "none";
+  }
+
+  /// The outermost list @p element is in, null where it is in none.
+  function topListOf(element) {
+    var top = null;
+    for (var at = element.parentElement; isListBox(at); at = at.parentElement) {
+      if (isList(at)) {
+        top = at;
+      }
+    }
+    return top;
+  }
+
+  /// How deep the list @p element is in sits, from 0.
+  function depthOf(element) {
+    var depth = -1;
+    for (var at = element.parentElement; isListBox(at); at = at.parentElement) {
+      if (isList(at)) {
+        depth += 1;
+      }
+    }
+    return depth;
+  }
+
+  var definitions = new WeakMap();
+
+  /// The style and levels of the top-level list @p list, as `data-odr-list`
+  /// states them; null for anything else.
+  function definitionOf(list) {
+    if (!isList(list) || !list.hasAttribute("data-odr-list")) {
+      return null;
+    }
+    if (!definitions.has(list)) {
+      definitions.set(list, JSON.parse(list.getAttribute("data-odr-list")));
+    }
+    return definitions.get(list);
+  }
+
+  function styleNameOf(list) {
+    var definition = definitionOf(list);
+    return definition === null ? null : definition.style;
+  }
+
+  /// The list @p paragraph is an item of, as `setParagraphList` spells it;
+  /// null where it is in none or the core keeps its marker.
+  function listOf(paragraph) {
+    var item = itemOf(paragraph);
+    if (item === null) {
+      return null;
+    }
+    var count = countOf(item);
+    var result = {
+      type: isOrdered(count.format) ? "ordered" : "unordered",
+      level: depthOf(paragraph),
+    };
+    // a list the page made has a style the core names on its own
+    var style = styleNameOf(topListOf(paragraph));
+    if (style !== null && style.indexOf(":") === -1) {
+      result.style = style;
+    }
+    return result;
+  }
+
+  /// Whether @p paragraph is an item that holds nothing.
+  function isBare(paragraph) {
+    return (
+      paragraph !== null &&
+      listOf(paragraph) !== null &&
+      paragraph.querySelector("[data-odr-id]:not(x-s)") === null &&
+      runsOf(paragraph).every(function (run) {
+        return run.textContent === "";
+      })
+    );
+  }
+
+  // the levels of the list style the core writes where no neighbour has one,
+  // as `default_list_style` and `default_numbering` do
+  function defaultDefinition(type) {
+    var levels = [];
+    for (var level = 0; level < 9; ++level) {
+      levels.push(
+        type === "ordered"
+          ? {
+              format: ["decimal", "letter_lower", "roman_lower"][level % 3],
+              label: "\u0001" + String.fromCharCode(level + 1) + ".",
+              start: 1,
+            }
+          : {
+              format: "bullet",
+              label: ["•", "◦", "▪"][level % 3],
+              start: 1,
+            }
+      );
+    }
+    return { style: "default:" + type, levels: levels };
+  }
+
+  /// Whether @p definition marks @p type at @p level.
+  function marks(definition, type, level) {
+    var at = definition === null ? undefined : definition.levels[level];
+    return at !== undefined && isOrdered(at.format) === (type === "ordered");
+  }
+
+  /// The definition @p paragraph takes for @p list, as the core picks a
+  /// style: the one stated, else its own list's or a neighbour's of the kind,
+  /// else the default.
+  function definitionFor(paragraph, list) {
+    var candidates = [paragraph, paragraphBefore(paragraph)];
+    candidates.push(paragraphAfter(paragraph));
+    for (var i = 0; i < candidates.length; ++i) {
+      var near = candidates[i];
+      var definition =
+        near !== null && itemOf(near) !== null
+          ? definitionOf(topListOf(near))
+          : null;
+      if (definition === null) {
+        continue;
+      }
+      if (
+        list.style !== undefined
+          ? definition.style === list.style
+          : marks(definition, list.type, list.level)
+      ) {
+        return definition;
+      }
+    }
+    if (list.style === undefined) {
+      return defaultDefinition(list.type);
+    }
+    var named = Array.prototype.find.call(
+      root.querySelectorAll("div.odr-list[data-odr-list]"),
+      function (each) {
+        return styleNameOf(each) === list.style;
+      }
+    );
+    return named === undefined ? null : definitionOf(named);
+  }
+
+  /// The deepest level @p paragraph may take in a list of @p style, as the
+  /// core allows: one below the item before it.
+  function deepestFor(paragraph, style) {
+    var before = paragraphBefore(paragraph);
+    if (
+      before === null ||
+      itemOf(before) === null ||
+      styleNameOf(topListOf(before)) !== style
+    ) {
+      return 0;
+    }
+    return depthOf(before) + 1;
+  }
+
+  // the moves of the list change being made, each with how to take it back
+  var listLog = null;
+  // the lists the page made, each counting on its own
+  var newLists = 0;
+
+  function place(node, parent, before) {
+    var from = node.parentNode;
+    var at = node.nextSibling;
+    parent.insertBefore(node, before);
+    listLog.push(function () {
+      if (from === null) {
+        node.parentNode.removeChild(node);
+      } else {
+        from.insertBefore(node, at);
+      }
+    });
+  }
+
+  function drop(node) {
+    var from = node.parentNode;
+    var at = node.nextSibling;
+    from.removeChild(node);
+    listLog.push(function () {
+      from.insertBefore(node, at);
+    });
+  }
+
+  function setCount(item, count) {
+    var before = item.getAttribute("data-odr-count");
+    item.setAttribute("data-odr-count", JSON.stringify(count));
+    counts.delete(item);
+    listLog.push(function () {
+      item.setAttribute("data-odr-count", before);
+      counts.delete(item);
+    });
+  }
+
+  /// Puts @p fields over the count of @p item; a `restart` of false takes
+  /// the restart away.
+  function updateCount(item, fields) {
+    var count = Object.assign({}, countOf(item), fields);
+    if (count.restart === false) {
+      delete count.restart;
+    }
+    setCount(item, count);
+  }
+
+  function setDefinition(list, definition) {
+    var before = list.getAttribute("data-odr-list");
+    list.setAttribute("data-odr-list", JSON.stringify(definition));
+    definitions.delete(list);
+    listLog.push(function () {
+      list.setAttribute("data-odr-list", before);
+      definitions.delete(list);
+    });
+  }
+
+  /// Moves what follows @p after in @p box into a copy of it after it, and
+  /// answers the copy.
+  function cutAfter(box, after) {
+    var copy = shellCopy(box, null);
+    place(copy, box.parentNode, box.nextSibling);
+    for (var node = after.nextSibling; node !== null; ) {
+      var next = node.nextSibling;
+      place(node, copy, null);
+      node = next;
+    }
+    return copy;
+  }
+
+  /// Takes @p paragraph out of every list around it, as the core does: the
+  /// items and lists it leaves are cut around it.
+  function leave(paragraph) {
+    while (isItem(paragraph.parentElement)) {
+      var item = paragraph.parentElement;
+      var list = item.parentElement;
+      var itemEmptied = item.firstElementChild === paragraph;
+      var listEmptied = itemEmptied && list.firstElementChild === item;
+      if (paragraph.nextElementSibling !== null) {
+        var rest = cutAfter(item, paragraph);
+        if (rest.hasAttribute("data-odr-count")) {
+          var count = Object.assign({}, countOf(item));
+          delete count.restart;
+          setCount(rest, count);
+        }
+      }
+      if (item.nextElementSibling !== null) {
+        var after = cutAfter(list, item);
+        // a restart stays with the numbering
+        var next = after.firstElementChild;
+        if (itemEmptied && restarts(item) && itemCounted(next)) {
+          updateCount(next, { restart: true, start: countOf(item).start });
+        }
+      }
+      place(paragraph, list.parentNode, list.nextSibling);
+      if (itemEmptied) {
+        drop(item);
+      }
+      if (listEmptied) {
+        drop(list);
+      }
+    }
+    var marker = paragraph.querySelector(":scope > x-s.odr-list-marker");
+    if (marker !== null) {
+      drop(marker);
+    }
+  }
+
+  function newBox(className, role) {
+    var box = document.createElement("div");
+    box.className = className;
+    box.setAttribute("role", role);
+    return box;
+  }
+
+  /// The counter the items of @p top count on.
+  function counterOf(top, definition) {
+    var item = top.querySelector("div.odr-list-item[data-odr-count]");
+    return item !== null ? countOf(item).counter : definition.counter;
+  }
+
+  /// Puts @p paragraph, in no list, into an item at @p level of the list of
+  /// @p definition before it, else the one after it, else a new one.
+  function join(paragraph, definition, level) {
+    var previous = paragraph.previousElementSibling;
+    var next = paragraph.nextElementSibling;
+    var item = newBox("odr-list-item", "listitem");
+    var top;
+    var restart = null;
+    if (
+      level === 0 &&
+      styleNameOf(previous) !== definition.style &&
+      styleNameOf(next) === definition.style
+    ) {
+      top = next;
+      var first = next.firstElementChild;
+      if (restarts(first)) {
+        restart = countOf(first).start;
+        updateCount(first, {
+          restart: false,
+          start: definition.levels[0].start,
+        });
+      }
+      place(item, next, first);
+    } else {
+      var list = previous;
+      if (styleNameOf(previous) !== definition.style) {
+        list = newBox("odr-list", "list");
+        var own = Object.assign({}, definition);
+        own.counter = "new:" + ++newLists;
+        // a list made afresh has a style of its own, as the core writes it
+        if (own.style.indexOf(":") !== -1) {
+          own.style = own.counter;
+        }
+        list.setAttribute("data-odr-list", JSON.stringify(own));
+        place(list, paragraph.parentNode, paragraph);
+        restart = definition.levels[0].start;
+      }
+      top = list;
+      for (var depth = 0; depth < level; ++depth) {
+        var last = list.lastElementChild;
+        var sub = last.lastElementChild;
+        if (!isList(sub)) {
+          sub = newBox("odr-list", "list");
+          place(sub, last, null);
+        }
+        list = sub;
+      }
+      place(item, list, null);
+    }
+    var count = Object.assign({}, definition.levels[level]);
+    count.counter = counterOf(top, definitionOf(top));
+    count.level = level;
+    if (level > 0) {
+      count.above = definition.levels.slice(0, level);
+    }
+    if (restart !== null) {
+      count.restart = true;
+      count.start = restart;
+    }
+    setCount(item, count);
+    place(paragraph, item, null);
+    var marker = document.createElement("x-s");
+    marker.className = "odr-list-marker";
+    place(marker, paragraph, paragraph.firstChild);
+
+    // a list after it that counts on joins, as the core joins one that
+    // continues the numbering or, in a docx, has the same `w:numId`
+    var following = top.nextElementSibling;
+    if (
+      styleNameOf(following) === definition.style &&
+      counterOf(following, definitionOf(following)) === count.counter
+    ) {
+      joinLists(top, following);
+    }
+  }
+
+  /// Moves the items of @p next, the list right after @p list, into it and
+  /// takes it away; an item with no paragraph of its own goes into the item
+  /// before it.
+  function joinLists(list, next) {
+    for (var item = next.firstElementChild; item !== null; ) {
+      var following = item.nextElementSibling;
+      var last = list.lastElementChild;
+      var first = item.firstElementChild;
+      if (isItem(last) && isList(first)) {
+        for (var child = first; child !== null; ) {
+          var sibling = child.nextElementSibling;
+          var tail = last.lastElementChild;
+          if (child === first && isList(tail)) {
+            joinLists(tail, child);
+          } else {
+            place(child, last, null);
+          }
+          child = sibling;
+        }
+        drop(item);
+      } else {
+        place(item, list, null);
+      }
+      item = following;
+    }
+    drop(next);
+  }
+
+  /// Puts @p paragraph into @p list, `{type, level, style}` as the wire has
+  /// it, or out of its list where that is null; null where the core would
+  /// refuse.
+  function setParagraphList(paragraph, list) {
+    var definition = null;
+    if (list !== null) {
+      definition = definitionFor(paragraph, list);
+      if (
+        definition === null ||
+        definition.levels[list.level] === undefined ||
+        (list.level > 0 &&
+          deepestFor(paragraph, definition.style) < list.level)
+      ) {
+        return null;
+      }
+    }
+    var wire = null;
+    if (list !== null) {
+      wire = { type: list.type, level: list.level };
+      if (definition.style.indexOf(":") === -1) {
+        wire.style = definition.style;
+      }
+    }
+    var log = [];
+    return {
+      ops: [
+        {
+          op: "setParagraphList",
+          id: idOf(paragraph),
+          from: listOf(paragraph),
+          list: wire,
+        },
+      ],
+      apply: function () {
+        listLog = [];
+        leave(paragraph);
+        if (definition !== null) {
+          join(paragraph, definition, list.level);
+        }
+        log = listLog;
+        listLog = null;
+        renumber();
+      },
+      revert: function () {
+        for (var i = log.length - 1; i >= 0; --i) {
+          log[i]();
+        }
+        renumber();
+      },
+    };
+  }
+
+  /// The paragraphs of the list @p paragraph is in, top to bottom: what a
+  /// list button on a collapsed caret switches.
+  function paragraphsOfList(paragraph) {
+    var top = topListOf(paragraph);
+    return Array.prototype.filter.call(
+      top.querySelectorAll("x-p[data-odr-id]"),
+      function (each) {
+        return isItem(each.parentElement) && topListOf(each) === top;
+      }
+    );
+  }
+
+  function itemCounted(element) {
+    return isItem(element) && element.hasAttribute("data-odr-count");
+  }
+
+  function restarts(element) {
+    return itemCounted(element) && countOf(element).restart === true;
+  }
+
+  /// The number the item @p paragraph opens starts its numbering at, null
+  /// where it counts on, as `setListStart` spells it; undefined where it is
+  /// in no list.
+  function listStartOf(paragraph) {
+    var item = itemOf(paragraph);
+    if (item === null) {
+      return undefined;
+    }
+    var count = countOf(item);
+    return restarts(item) && isOrdered(count.format) ? count.start : null;
+  }
+
+  /// The nearest top-level list before @p top that numbers its first level,
+  /// null where there is none.
+  function numberedBefore(top) {
+    var found = null;
+    var lists = root.querySelectorAll("div.odr-list[data-odr-list]");
+    for (var i = 0; i < lists.length && lists[i] !== top; ++i) {
+      var first = definitionOf(lists[i]).levels[0];
+      if (first !== undefined && isOrdered(first.format)) {
+        found = lists[i];
+      }
+    }
+    return found;
+  }
+
+  /// Makes the items from @p item on that count with it, and their lists,
+  /// count on after the list @p numbered, in its style.
+  function continueAfter(item, numbered) {
+    var definition = definitionOf(numbered);
+    var last = Array.prototype.filter
+      .call(numbered.children, itemCounted)
+      .pop();
+    var counter = countOf(last).counter;
+    var from = countOf(item).counter;
+    var items = root.querySelectorAll("div.odr-list-item[data-odr-count]");
+    var after = false;
+    for (var i = 0; i < items.length; ++i) {
+      after = after || items[i] === item;
+      var count = countOf(items[i]);
+      if (!after || count.counter !== from) {
+        continue;
+      }
+      var adopted = Object.assign({}, definition.levels[count.level]);
+      adopted.counter = counter;
+      adopted.level = count.level;
+      if (count.level > 0) {
+        adopted.above = definition.levels.slice(0, count.level);
+      }
+      if (items[i] !== item && count.restart) {
+        adopted.restart = true;
+        adopted.start = count.start;
+      }
+      setCount(items[i], adopted);
+      var top = topListOf(items[i].firstElementChild || items[i]);
+      if (top !== null && styleNameOf(top) !== definition.style) {
+        setDefinition(top, definition);
+      }
+    }
+  }
+
+  /// How the level of the item @p paragraph opens marks it, as
+  /// `setListLabel` spells it; undefined where it is in no list.
+  function listLabelOf(paragraph) {
+    var item = itemOf(paragraph);
+    if (item === null) {
+      return undefined;
+    }
+    var count = countOf(item);
+    return count.format === "bullet"
+      ? { bullet: count.label }
+      : { format: count.format };
+  }
+
+  /// @p level marked with @p label.
+  function relabelled(level, label) {
+    return Object.assign(
+      {},
+      level,
+      label.bullet !== undefined ? { label: label.bullet } : label
+    );
+  }
+
+  /// Marks the level of the item @p paragraph opens with @p label in every
+  /// list of its style, or of its family where the core states one; null
+  /// where the core would refuse.
+  function setListLabel(paragraph, label) {
+    var item = itemOf(paragraph);
+    var top = topListOf(paragraph);
+    var definition = definitionOf(top);
+    var count = item === null ? null : countOf(item);
+    if (
+      definition === null ||
+      count === null ||
+      count.format === "none" ||
+      (count.format === "bullet") !== (label.bullet !== undefined)
+    ) {
+      return null;
+    }
+    var level = count.level;
+    var reaches = function (list) {
+      var each = definitionOf(list);
+      return definition.family !== undefined
+        ? each.family === definition.family
+        : each.style === definition.style;
+    };
+    var log = [];
+    return {
+      ops: [
+        {
+          op: "setListLabel",
+          id: idOf(paragraph),
+          from: listLabelOf(paragraph),
+          label: label,
+        },
+      ],
+      apply: function () {
+        listLog = [];
+        // a pptx level may hold both kinds; the label is for its own
+        var kind = function (at) {
+          return isOrdered(at.format) === (label.bullet === undefined);
+        };
+        var lists = root.querySelectorAll("div.odr-list[data-odr-list]");
+        Array.prototype.filter.call(lists, reaches).forEach(function (list) {
+          var own = Object.assign({}, definitionOf(list));
+          if (kind(own.levels[level])) {
+            own.levels = own.levels.slice();
+            own.levels[level] = relabelled(own.levels[level], label);
+            setDefinition(list, own);
+          }
+          var items = list.querySelectorAll(
+            "div.odr-list-item[data-odr-count]"
+          );
+          items.forEach(function (each) {
+            var counted = countOf(each);
+            if (counted.level === level) {
+              if (kind(counted)) {
+                setCount(each, relabelled(counted, label));
+              }
+            } else if (
+              counted.level > level &&
+              counted.above !== undefined &&
+              kind(counted.above[level])
+            ) {
+              var above = counted.above.slice();
+              above[level] = relabelled(above[level], label);
+              updateCount(each, { above: above });
+            }
+          });
+        });
+        log = listLog;
+        listLog = null;
+        renumber();
+      },
+      revert: function () {
+        for (var i = log.length - 1; i >= 0; --i) {
+          log[i]();
+        }
+        renumber();
+      },
+    };
+  }
+
+  /// Starts the numbering at the item @p paragraph opens again at @p start,
+  /// or lets it count on where that is null; null where the core would
+  /// refuse.
+  function setListStart(paragraph, start) {
+    var item = itemOf(paragraph);
+    if (
+      item === null ||
+      depthOf(paragraph) !== 0 ||
+      !isOrdered(countOf(item).format) ||
+      definitionOf(topListOf(paragraph)).restarts === false
+    ) {
+      return null;
+    }
+    var log = [];
+    var op = {
+      op: "setListStart",
+      id: idOf(paragraph),
+      from: listStartOf(paragraph),
+      start: start,
+    };
+    var top = topListOf(paragraph);
+    if (
+      start === null &&
+      op.from !== null &&
+      top.firstElementChild === item &&
+      numberedBefore(top) !== null
+    ) {
+      continuations.add(op);
+    }
+    return {
+      ops: [op],
+      apply: function () {
+        listLog = [];
+        var top = topListOf(paragraph);
+        var levels = definitionOf(top).levels;
+        if (start !== null) {
+          updateCount(item, { restart: true, start: start });
+        } else if (top.firstElementChild !== item) {
+          updateCount(item, { restart: false, start: levels[0].start });
+        } else {
+          var numbered = numberedBefore(top);
+          if (numbered !== null) {
+            continueAfter(item, numbered);
+            if (top.previousElementSibling === numbered) {
+              joinLists(numbered, top);
+            }
+          }
+        }
+        log = listLog;
+        listLog = null;
+        renumber();
+      },
+      revert: function () {
+        for (var i = log.length - 1; i >= 0; --i) {
+          log[i]();
+        }
+        renumber();
+      },
+    };
   }
 
   // -------------------------------------------------------------------- log
@@ -218,6 +1162,9 @@
 
   // the run a merge's paragraph ended with, which its inverse splits after
   var merges = new WeakMap();
+  // `setListStart`s that make a list continue another, whose style it takes
+  // and which it may join; as in the core, no op takes that back
+  var continuations = new WeakSet();
 
   /// The op that takes @p op back, null for one that has none. See
   /// `docs/design/document-editing.md`.
@@ -230,6 +1177,10 @@
       case "deleteText":
         return { op: "insertText", id: op.id, offset: op.offset, text: op.text };
       case "insertRun":
+      case "insertLineBreak":
+      case "insertImage":
+      case "insertAnnotation":
+      case "insertTable":
       case "insertParagraph":
       case "insertTextBox":
       case "restoreElement":
@@ -258,6 +1209,26 @@
       case "setTextStyle":
       case "setParagraphStyle":
         return { op: op.op, id: op.id, from: op.style, style: op.from };
+      case "setParagraphList":
+        return { op: op.op, id: op.id, from: op.list, list: op.from };
+      case "setListStart":
+        if (continuations.has(op)) {
+          return null;
+        }
+        return { op: op.op, id: op.id, from: op.start, start: op.from };
+      case "setListLabel":
+        return { op: op.op, id: op.id, from: op.label, label: op.from };
+      case "setFrameBox":
+        return { op: op.op, id: op.id, from: op.box, box: op.from };
+      case "insertRows":
+        return { op: "deleteRows", id: op.id, row: op.row, count: op.count };
+      case "insertColumns":
+        return {
+          op: "deleteColumns",
+          id: op.id,
+          column: op.column,
+          count: op.count,
+        };
       default:
         return null;
     }
@@ -312,6 +1283,43 @@
         return op.after !== undefined
           ? insertRun(byId(op.after), "after", op.text, op.id)
           : insertRun(byId(op.before), "before", op.text, op.id);
+      case "insertLineBreak":
+        if (op.parent !== undefined) {
+          return insertLineBreak(byId(op.parent), "parent", op.id);
+        }
+        return op.after !== undefined
+          ? insertLineBreak(byId(op.after), "after", op.id)
+          : insertLineBreak(byId(op.before), "before", op.id);
+      case "insertTable":
+        return insertTableBefore(
+          byId(op.before),
+          op.rows,
+          op.columns,
+          op.id,
+          op.paragraphs
+        );
+      case "insertRows":
+      case "insertColumns":
+      case "deleteRows":
+      case "deleteColumns":
+        return remoteTableStep(op);
+      case "insertImage":
+        if (op.page !== undefined) {
+          return placeImage(byId(op.page), op, op.id);
+        }
+        if (op.parent !== undefined) {
+          return insertImage(byId(op.parent), "parent", op, op.id);
+        }
+        return op.after !== undefined
+          ? insertImage(byId(op.after), "after", op, op.id)
+          : insertImage(byId(op.before), "before", op, op.id);
+      case "insertAnnotation":
+        if (op.parent !== undefined) {
+          return insertAnnotation(byId(op.parent), "parent", op, op.id);
+        }
+        return op.after !== undefined
+          ? insertAnnotation(byId(op.after), "after", op, op.id)
+          : insertAnnotation(byId(op.before), "before", op, op.id);
       case "removeElement": {
         var element = byId(op.id);
         var removal = removeElement(element);
@@ -375,7 +1383,7 @@
       case "mergeParagraph": {
         var merged = byId(op.paragraph);
         var next = byId(op.next);
-        if (merged.nextElementSibling !== next) {
+        if (paragraphAfter(merged) !== next) {
           throw new Error("element " + op.next + " does not follow");
         }
         var merge = mergeParagraph(merged);
@@ -395,6 +1403,29 @@
         return setRunStyle(byId(op.id), op.style);
       case "setParagraphStyle":
         return setParagraphStyle(byId(op.id), op.style);
+      case "setFrameBox":
+        return setFrameBox(byId(op.id), op.box);
+      case "setParagraphList": {
+        var listing = setParagraphList(byId(op.id), op.list);
+        if (listing === null) {
+          throw new Error("paragraph " + op.id + " cannot take that list");
+        }
+        return listing;
+      }
+      case "setListStart": {
+        var restart = setListStart(byId(op.id), op.start);
+        if (restart === null) {
+          throw new Error("paragraph " + op.id + " cannot restart");
+        }
+        return restart;
+      }
+      case "setListLabel": {
+        var relabel = setListLabel(byId(op.id), op.label);
+        if (relabel === null) {
+          throw new Error("paragraph " + op.id + " cannot take that label");
+        }
+        return relabel;
+      }
       default:
         throw new Error("no view of " + op.op);
     }
@@ -436,14 +1467,23 @@
       throw new Error("no removed element " + id);
     }
     var from = element.odrRemovedFrom;
+    var styled = from.styled || null;
     return {
       ops: [],
       apply: function () {
         putBack(from.parent, element, from.next);
+        if (styled !== null) {
+          from.parent.insertBefore(styled, element.nextSibling);
+          refreshLineBox(paragraphOf(element));
+        }
         removedRemotely.delete(key);
       },
       revert: function () {
         element.parentNode.removeChild(element);
+        if (styled !== null) {
+          styled.parentNode.removeChild(styled);
+          refreshLineBox(paragraphOf(from.parent));
+        }
         removedRemotely.set(key, element);
       },
     };
@@ -492,12 +1532,17 @@
   }
 
   /// The ops that do @p steps again after their inverse, which brings back
-  /// what they created rather than creating it twice.
+  /// what they created rather than creating it twice; null where one cannot,
+  /// as rows a delete took for good.
   function redoOf(steps) {
     var ops = [];
     for (var i = 0; i < steps.length; ++i) {
       for (var j = 0; j < steps[i].ops.length; ++j) {
-        ops.push(invertOp(invertOp(steps[i].ops[j])));
+        var again = invertOp(invertOp(steps[i].ops[j]));
+        if (again === null) {
+          return null;
+        }
+        ops.push(again);
       }
     }
     return ops;
@@ -742,18 +1787,625 @@
     };
   }
 
+  /// A line break beside the run @p anchor, or last in the paragraph
+  /// @p anchor where @p where is `"parent"`. The empty `x-s` after the `<br>`
+  /// is what the renderer writes for the style of the line it opens.
+  function insertLineBreak(anchor, where, given) {
+    var id = given === undefined ? mint() : given;
+    var lineBreak = document.createElement("br");
+    lineBreak.setAttribute("data-odr-id", String(id));
+    var styled = document.createElement("x-s");
+    if (where !== "parent" && anchor.hasAttribute("style")) {
+      styled.setAttribute("style", anchor.getAttribute("style"));
+    }
+    var paragraph = where === "parent" ? anchor : paragraphOf(anchor);
+    var op = { op: "insertLineBreak", id: id };
+    op[where] = idOf(anchor);
+    return {
+      element: lineBreak,
+      ops: [op],
+      apply: function () {
+        var parent = where === "parent" ? anchor : anchor.parentNode;
+        var before =
+          where === "parent"
+            ? lineBoxOf(anchor)
+            : where === "after"
+              ? anchor.nextSibling
+              : anchor;
+        parent.insertBefore(lineBreak, before);
+        parent.insertBefore(styled, before);
+        refreshLineBox(paragraph);
+      },
+      revert: function () {
+        lineBreak.parentNode.removeChild(lineBreak);
+        styled.parentNode.removeChild(styled);
+        refreshLineBox(paragraph);
+      },
+    };
+  }
+
+  /// The frame the renderer draws around a picture of @p image, placed by
+  /// @p style, the `img` filling it.
+  function pictureFrame(image, id, style) {
+    var frame = document.createElement("div");
+    frame.setAttribute(
+      "style",
+      style + "width:" + image.width + ";height:" + image.height + ";"
+    );
+    frame.setAttribute("data-odr-id", String(id));
+    var picture = document.createElement("img");
+    picture.setAttribute(
+      "style",
+      "position:absolute;left:0;top:0;width:100%;height:100%"
+    );
+    picture.setAttribute("alt", "");
+    picture.setAttribute("src", "data:" + image.type + ";base64," + image.data);
+    frame.appendChild(picture);
+    return frame;
+  }
+
+  /// The `insertImage` op of @p image, yet to be placed.
+  function imageOp(image, id) {
+    return {
+      op: "insertImage",
+      id: id,
+      data: image.data,
+      type: image.type,
+      width: image.width,
+      height: image.height,
+    };
+  }
+
+  /// A picture of @p image (`{data, type, width, height}`) as a character,
+  /// placed as `insertLineBreak` places a line break.
+  function insertImage(anchor, where, image, given) {
+    var id = given === undefined ? mint() : given;
+    var frame = pictureFrame(
+      image,
+      id,
+      "position:relative;display:inline-block;"
+    );
+    var paragraph = where === "parent" ? anchor : paragraphOf(anchor);
+    var op = imageOp(image, id);
+    op[where] = idOf(anchor);
+    return {
+      element: frame,
+      ops: [op],
+      apply: function () {
+        var parent = where === "parent" ? anchor : anchor.parentNode;
+        var before =
+          where === "parent"
+            ? lineBoxOf(anchor)
+            : where === "after"
+              ? anchor.nextSibling
+              : anchor;
+        parent.insertBefore(frame, before);
+        refreshLineBox(paragraph);
+      },
+      revert: function () {
+        frame.parentNode.removeChild(frame);
+        refreshLineBox(paragraph);
+      },
+    };
+  }
+
+  /// A comment of @p note (`{author, date, text}`), placed as
+  /// `insertLineBreak` places a line break; marked up as the render marks one.
+  function insertAnnotation(anchor, where, note, given) {
+    var id = given === undefined ? mint() : given;
+    var marker = document.createElement("x-annotation");
+    marker.setAttribute("tabindex", "0");
+    marker.setAttribute("contenteditable", "false");
+    marker.setAttribute("aria-label", "comment");
+    marker.setAttribute("data-odr-id", id);
+    var aside = marker.appendChild(document.createElement("aside"));
+    aside.setAttribute("contenteditable", "true");
+    var date = /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(note.date || "")
+      ? note.date.slice(0, 10) + " " + note.date.slice(11, 16)
+      : note.date || "";
+    var head = [note.author || "", date].filter(Boolean).join(", ");
+    if (head !== "") {
+      var line = aside.appendChild(document.createElement("div"));
+      line.className = "odr-annotation-head";
+      line.setAttribute("contenteditable", "false");
+      line.textContent = head;
+    }
+    // a local one names its paragraph and run, so its text edits at once;
+    // another participant's has the names its op gave, if any
+    var named = function (name) {
+      return name !== undefined ? name : given === undefined ? mint() : null;
+    };
+    var text = aside.appendChild(document.createElement("x-p"));
+    text.style.display = "block";
+    var paragraphId = named(note.paragraph);
+    if (paragraphId !== null) {
+      text.setAttribute("data-odr-id", paragraphId);
+    }
+    var runId = null;
+    if (note.text) {
+      runId = named(note.run);
+      var run = text.appendChild(document.createElement("x-s"));
+      if (runId !== null) {
+        run.setAttribute("data-odr-id", runId);
+      }
+      run.textContent = note.text;
+    }
+    text.appendChild(document.createElement(note.text ? "wbr" : "br"));
+
+    var paragraph = where === "parent" ? anchor : paragraphOf(anchor);
+    var op = {
+      op: "insertAnnotation",
+      id: id,
+      author: note.author || "",
+      date: note.date || "",
+      text: note.text || "",
+    };
+    if (paragraphId !== null) {
+      op.paragraph = paragraphId;
+    }
+    if (runId !== null) {
+      op.run = runId;
+    }
+    op[where] = idOf(anchor);
+    return {
+      element: marker,
+      ops: [op],
+      apply: function () {
+        var parent = where === "parent" ? anchor : anchor.parentNode;
+        var before =
+          where === "parent"
+            ? lineBoxOf(anchor)
+            : where === "after"
+              ? anchor.nextSibling
+              : anchor;
+        parent.insertBefore(marker, before);
+        refreshLineBox(paragraph);
+      },
+      revert: function () {
+        marker.parentNode.removeChild(marker);
+        refreshLineBox(paragraph);
+      },
+    };
+  }
+
+  /// A picture of @p image on the slide or drawing page @p page, at
+  /// `image.x` and `image.y`.
+  function placeImage(page, image, given) {
+    var id = given === undefined ? mint() : given;
+    var frame = pictureFrame(
+      image,
+      id,
+      "display:block;position:absolute;left:" +
+        image.x +
+        ";top:" +
+        image.y +
+        ";"
+    );
+    var op = imageOp(image, id);
+    op.page = pageIdOf(page);
+    op.x = image.x;
+    op.y = image.y;
+    return {
+      element: frame,
+      ops: [op],
+      apply: function () {
+        page.appendChild(frame);
+      },
+      revert: function () {
+        page.removeChild(frame);
+      },
+    };
+  }
+
+  /// A table of @p rows by @p columns before @p paragraph, drawn as the
+  /// renderer draws the one core writes: as wide as the text, in columns of
+  /// one width, plain borders, an empty paragraph in each cell.
+  function insertTableBefore(paragraph, rows, columns, given, paragraphs) {
+    var id = given === undefined ? mint() : given;
+    var ids = [];
+    var table = document.createElement("table");
+    table.setAttribute("cellpadding", "0");
+    table.setAttribute("border", "0");
+    table.setAttribute("cellspacing", "0");
+    table.setAttribute("data-odr-id", String(id));
+    table.style.width = "100%";
+    for (var column = 0; column < columns; ++column) {
+      table.appendChild(document.createElement("col")).style.width =
+        100 / columns + "%";
+    }
+    for (var row = 0; row < rows; ++row) {
+      var line = table.appendChild(document.createElement("tr"));
+      for (column = 0; column < columns; ++column) {
+        var cell = line.appendChild(document.createElement("td"));
+        cell.setAttribute(
+          "style",
+          "padding:0.097cm;border:0.5pt solid #000000;"
+        );
+        var inner = cell.appendChild(document.createElement("x-p"));
+        var made = paragraphs === undefined ? mint() : paragraphs[ids.length];
+        inner.setAttribute("style", "display:block;");
+        inner.setAttribute("data-odr-id", String(made));
+        inner.appendChild(document.createElement("br"));
+        ids.push(made);
+      }
+    }
+    return {
+      element: table,
+      ops: [
+        {
+          op: "insertTable",
+          before: idOf(paragraph),
+          rows: rows,
+          columns: columns,
+          id: id,
+          paragraphs: ids,
+        },
+      ],
+      apply: function () {
+        paragraph.parentNode.insertBefore(table, paragraph);
+      },
+      revert: function () {
+        table.parentNode.removeChild(table);
+      },
+    };
+  }
+
+  /// The grid of @p table: for each row and column the cell there, with the
+  /// row and column it starts at. Null for a table whose rows leave a hole
+  /// or fill grids of different widths.
+  function tableGrid(table) {
+    var rows = table.rows;
+    var grid = [];
+    for (var r = 0; r < rows.length; ++r) {
+      grid.push([]);
+    }
+    for (r = 0; r < rows.length; ++r) {
+      var column = 0;
+      for (var i = 0; i < rows[r].cells.length; ++i) {
+        var cell = rows[r].cells[i];
+        while (grid[r][column] !== undefined) {
+          ++column;
+        }
+        var bottom = Math.min(rows.length, r + cell.rowSpan);
+        for (var below = r; below < bottom; ++below) {
+          for (var right = column; right < column + cell.colSpan; ++right) {
+            grid[below][right] = { cell: cell, row: r, column: column };
+          }
+        }
+        column += cell.colSpan;
+      }
+    }
+    var width = rows.length > 0 ? grid[0].length : 0;
+    for (r = 0; r < grid.length; ++r) {
+      if (grid[r].length !== width || grid[r].indexOf(undefined) >= 0) {
+        return null;
+      }
+    }
+    return width > 0 ? grid : null;
+  }
+
+  /// An empty cell in the style of @p like spanning @p columns, its
+  /// paragraph @p id.
+  function emptyCell(like, columns, id) {
+    var cell = document.createElement("td");
+    if (like.hasAttribute("style")) {
+      cell.setAttribute("style", like.getAttribute("style"));
+    }
+    if (columns > 1) {
+      cell.colSpan = columns;
+    }
+    var paragraph = cell.appendChild(document.createElement("x-p"));
+    var model = like.querySelector("x-p");
+    ["class", "style"].forEach(function (name) {
+      if (model !== null && model.hasAttribute(name)) {
+        paragraph.setAttribute(name, model.getAttribute(name));
+      }
+    });
+    if (!paragraph.hasAttribute("style")) {
+      paragraph.setAttribute("style", "display:block;");
+    }
+    paragraph.setAttribute("data-odr-id", String(id));
+    paragraph.appendChild(document.createElement("br"));
+    return cell;
+  }
+
+  /// The paragraph names @p given lists, else new ones.
+  function namer(given) {
+    var ids = [];
+    return {
+      ids: ids,
+      next: function () {
+        var id = given === undefined ? mint() : given[ids.length];
+        ids.push(id);
+        return id;
+      },
+    };
+  }
+
+  /// Inserts @p count rows at @p row of @p table, as `Table::insert_rows`
+  /// does; the new cells' paragraphs named @p given.
+  function insertRowsAt(table, row, count, given) {
+    var grid = tableGrid(table);
+    var rows = table.rows;
+    var like = Math.min(row, rows.length - 1);
+    var names = namer(given);
+    var lines = [];
+    var grown = [];
+    for (var k = 0; k < count; ++k) {
+      var line = document.createElement("tr");
+      if (rows[like].hasAttribute("style")) {
+        line.setAttribute("style", rows[like].getAttribute("style"));
+      }
+      for (var column = 0; column < grid[like].length; ++column) {
+        var owner = grid[like][column];
+        if (owner.row < row && owner.row + owner.cell.rowSpan > row) {
+          if (k === 0 && owner.column === column) {
+            grown.push(owner.cell);
+          }
+        } else if (owner.row !== like || owner.column === column) {
+          line.appendChild(
+            emptyCell(
+              owner.cell,
+              owner.row === like ? owner.cell.colSpan : 1,
+              names.next()
+            )
+          );
+        }
+      }
+      lines.push(line);
+    }
+    var last = rows[rows.length - 1];
+    var before = row < rows.length ? rows[row] : last.nextSibling;
+    var parent = row < rows.length ? rows[row].parentNode : last.parentNode;
+    return {
+      ops: [
+        {
+          op: "insertRows",
+          id: idOf(table),
+          row: row,
+          count: count,
+          paragraphs: names.ids,
+        },
+      ],
+      apply: function () {
+        lines.forEach(function (line) {
+          parent.insertBefore(line, before);
+        });
+        grown.forEach(function (cell) {
+          cell.rowSpan += count;
+        });
+      },
+      revert: function () {
+        lines.forEach(function (line) {
+          parent.removeChild(line);
+        });
+        grown.forEach(function (cell) {
+          cell.rowSpan -= count;
+        });
+      },
+    };
+  }
+
+  /// Inserts @p count columns at @p column of @p table, as
+  /// `Table::insert_columns` does.
+  function insertColumnsAt(table, column, count, given) {
+    var grid = tableGrid(table);
+    var width = grid[0].length;
+    var like = Math.min(column, width - 1);
+    var names = namer(given);
+    var placed = [];
+    var grown = [];
+    for (var r = 0; r < grid.length; ++r) {
+      var owner = grid[r][like];
+      if (
+        owner.column < column &&
+        owner.column + owner.cell.colSpan > column
+      ) {
+        if (owner.row === r) {
+          grown.push(owner.cell);
+        }
+        continue;
+      }
+      var before = null;
+      for (var c = column; c < width && before === null; ++c) {
+        if (grid[r][c].row === r && grid[r][c].column === c) {
+          before = grid[r][c].cell;
+        }
+      }
+      for (var k = 0; k < count; ++k) {
+        placed.push({
+          cell: emptyCell(owner.cell, 1, names.next()),
+          row: table.rows[r],
+          before: before,
+        });
+      }
+    }
+    var columns = table.querySelectorAll(
+      ":scope > col, :scope > colgroup > col"
+    );
+    var definitions = [];
+    for (k = 0; columns.length > 0 && k < count; ++k) {
+      definitions.push(columns[like].cloneNode(false));
+    }
+    return {
+      ops: [
+        {
+          op: "insertColumns",
+          id: idOf(table),
+          column: column,
+          count: count,
+          paragraphs: names.ids,
+        },
+      ],
+      apply: function () {
+        placed.forEach(function (place) {
+          place.row.insertBefore(place.cell, place.before);
+        });
+        grown.forEach(function (cell) {
+          cell.colSpan += count;
+        });
+        definitions.forEach(function (definition) {
+          var at = columns[like];
+          at.parentNode.insertBefore(
+            definition,
+            column < width ? columns[column] : at.nextSibling
+          );
+        });
+      },
+      revert: function () {
+        placed.forEach(function (place) {
+          place.row.removeChild(place.cell);
+        });
+        definitions.forEach(function (definition) {
+          definition.parentNode.removeChild(definition);
+        });
+        grown.forEach(function (cell) {
+          cell.colSpan -= count;
+        });
+      },
+    };
+  }
+
+  /// Removes @p count rows or columns, by @p rows, from @p at on, as
+  /// `Table::delete_rows` and `delete_columns` do; null where a cell starts
+  /// among them and spans past them, or they are all there are.
+  function deleteCellsAt(table, rows, at, count) {
+    var grid = tableGrid(table);
+    var size = rows ? grid.length : grid[0].length;
+    if (count >= size) {
+      return null;
+    }
+    var end = at + count;
+    var gone = [];
+    var shrunk = [];
+    var seen = new Set();
+    for (var r = 0; r < grid.length; ++r) {
+      for (var c = 0; c < grid[r].length; ++c) {
+        var owner = grid[r][c];
+        if (owner.row !== r || owner.column !== c || seen.has(owner.cell)) {
+          continue;
+        }
+        seen.add(owner.cell);
+        var start = rows ? r : c;
+        var span = rows ? owner.cell.rowSpan : owner.cell.colSpan;
+        var stop = start + span;
+        if (start >= at && start < end) {
+          if (stop > end) {
+            return null;
+          }
+          gone.push(owner.cell);
+        } else if (start < at && stop > at) {
+          shrunk.push({ cell: owner.cell, by: Math.min(stop, end) - at });
+        }
+      }
+    }
+    var removed = [];
+    if (rows) {
+      for (r = at; r < end; ++r) {
+        removed.push(table.rows[r]);
+      }
+    } else {
+      var columns = table.querySelectorAll(
+        ":scope > col, :scope > colgroup > col"
+      );
+      for (c = at; c < end && c < columns.length; ++c) {
+        removed.push(columns[c]);
+      }
+      removed = removed.concat(gone);
+    }
+    var places = removed.map(function (node) {
+      return { node: node, parent: node.parentNode, next: node.nextSibling };
+    });
+    var name = rows ? "rowSpan" : "colSpan";
+    var op = { op: rows ? "deleteRows" : "deleteColumns", id: idOf(table) };
+    op[rows ? "row" : "column"] = at;
+    op.count = count;
+    return {
+      ops: [op],
+      apply: function () {
+        places.forEach(function (place) {
+          place.parent.removeChild(place.node);
+        });
+        shrunk.forEach(function (change) {
+          change.cell[name] -= change.by;
+        });
+      },
+      revert: function () {
+        for (var i = places.length - 1; i >= 0; --i) {
+          places[i].parent.insertBefore(places[i].node, places[i].next);
+        }
+        shrunk.forEach(function (change) {
+          change.cell[name] += change.by;
+        });
+      },
+    };
+  }
+
+  /// The step of another participant's row or column @p op; throws where
+  /// this page cannot take it.
+  function remoteTableStep(op) {
+    var table = byId(op.id);
+    var rows = op.op.endsWith("Rows");
+    var at = rows ? op.row : op.column;
+    var grid = table.tagName === "TABLE" ? tableGrid(table) : null;
+    if (grid === null) {
+      throw new Error("no table " + op.id);
+    }
+    var step = null;
+    if (op.op === "insertRows") {
+      step = insertRowsAt(table, at, op.count, op.paragraphs);
+    } else if (op.op === "insertColumns") {
+      step = insertColumnsAt(table, at, op.count, op.paragraphs);
+    } else {
+      step = deleteCellsAt(table, rows, at, op.count);
+    }
+    var made = step === null ? null : step.ops[0].paragraphs;
+    if (step === null || (made !== undefined && made.length !==
+        (op.paragraphs || []).length)) {
+      throw new Error("a table edit this page cannot follow");
+    }
+    return step;
+  }
+
+  /// The empty, unaddressed `x-s` the renderer writes after line break
+  /// @p element, or null.
+  function styledLineOf(element) {
+    var next = element.nextSibling;
+    return element.nodeName === "BR" &&
+      next !== null &&
+      next.nodeName === "X-S" &&
+      !next.hasAttribute("data-odr-id") &&
+      next.firstChild === null
+      ? next
+      : null;
+  }
+
   function removeElement(element) {
     var parent = element.parentNode;
-    var at = element.nextSibling;
+    var styled = styledLineOf(element);
+    var at = styled === null ? element.nextSibling : styled.nextSibling;
+    var paragraph = element.nodeName === "BR" ? paragraphOf(element) : null;
     return {
       ops: [{ op: "removeElement", id: idOf(element) }],
       apply: function () {
         // where it sat, for a restore another participant sends
-        element.odrRemovedFrom = { parent: parent, next: at };
+        element.odrRemovedFrom = { parent: parent, next: at, styled: styled };
         parent.removeChild(element);
+        if (styled !== null) {
+          parent.removeChild(styled);
+        }
+        if (paragraph !== null) {
+          refreshLineBox(paragraph);
+        }
       },
       revert: function () {
         putBack(parent, element, at);
+        if (styled !== null) {
+          parent.insertBefore(styled, element.nextSibling);
+        }
+        if (paragraph !== null) {
+          refreshLineBox(paragraph);
+        }
       },
     };
   }
@@ -775,7 +2427,7 @@
   /// Whether something other than the line box follows @p node.
   function followedByContent(node) {
     for (var next = node.nextSibling; next !== null; next = next.nextSibling) {
-      if (next.nodeName !== "BR" && next.nodeName !== "WBR") {
+      if (!isLineBox(next)) {
         return true;
       }
     }
@@ -798,7 +2450,7 @@
     var node = stays === null ? element.firstChild : stays.nextSibling;
     while (node !== null) {
       var next = node.nextSibling;
-      if (node.nodeName !== "BR" && node.nodeName !== "WBR") {
+      if (!isLineBox(node) && !(node.matches && node.matches(MARKER))) {
         moved.push(node);
         copy.appendChild(node);
       }
@@ -847,6 +2499,10 @@
           level = level.parentNode;
         }
         tail = splitLevel(paragraph, stays, id, undoLog);
+        var unsplit = splitItem(paragraph, tail);
+        if (unsplit !== null) {
+          undoLog.push(unsplit);
+        }
         refreshLineBox(paragraph);
         refreshLineBox(tail);
       },
@@ -864,11 +2520,12 @@
   /// @p paragraph takes the children of the paragraph after it, which goes.
   function mergeParagraph(paragraph) {
     var next = null;
+    var listed = false;
     var undoLog = [];
     var op = {
       op: "mergeParagraph",
       paragraph: idOf(paragraph),
-      next: idOf(paragraph.nextElementSibling),
+      next: idOf(paragraphAfter(paragraph)),
     };
     // its own, not one of a text box it holds
     var addressed = Array.prototype.filter.call(
@@ -885,8 +2542,9 @@
       ops: [op],
       apply: function () {
         undoLog = [];
-        next = paragraph.nextElementSibling;
+        next = paragraphAfter(paragraph);
         var parent = next.parentNode;
+        listed = isListBox(parent);
         var at = next.nextSibling;
         undoLog.push(function () {
           parent.insertBefore(next, at);
@@ -895,7 +2553,7 @@
         var node = next.firstChild;
         while (node !== null) {
           var following = node.nextSibling;
-          if (node.nodeName !== "BR" && node.nodeName !== "WBR") {
+          if (!isLineBox(node) && !(node.matches && node.matches(MARKER))) {
             (function (moved, from, back) {
               undoLog.push(function () {
                 from.insertBefore(moved, back);
@@ -906,7 +2564,22 @@
           node = following;
         }
         parent.removeChild(next);
+        // as the core does: the item and the lists that leaves empty go
+        var box = parent;
+        while (isListBox(box) && box.firstElementChild === null) {
+          (function (emptied, holder, after) {
+            undoLog.push(function () {
+              holder.insertBefore(emptied, after);
+            });
+          })(box, box.parentNode, box.nextSibling);
+          var above = box.parentNode;
+          above.removeChild(box);
+          box = above;
+        }
         refreshLineBox(paragraph);
+        if (listed) {
+          renumber();
+        }
       },
       revert: function () {
         for (var i = undoLog.length - 1; i >= 0; --i) {
@@ -915,6 +2588,9 @@
         undoLog = [];
         refreshLineBox(paragraph);
         refreshLineBox(next);
+        if (listed) {
+          renumber();
+        }
       },
     };
   }
@@ -940,10 +2616,7 @@
         from[key] = shown[key];
       }
     }
-    // the wire has no null colour and no unsized run
-    if (from.color === null) {
-      from.color = "#000000";
-    }
+    // the wire has no unsized run
     if (from.size === null) {
       from.size = "12pt";
     }
@@ -1003,10 +2676,18 @@
     "highlight",
     "color",
     "size",
+    "font",
+    "position",
   ];
 
   // the properties a toggle flips
   var toggles = ["bold", "italic", "underline", "strikethrough"];
+
+  // the toggles that make a list, and the `list` each states
+  var listTypes = { orderedList: "ordered", unorderedList: "unordered" };
+
+  // the toggles that raise or lower the text, and the `position` each states
+  var positions = { superscript: "super", subscript: "sub" };
 
   // the input types a chord raises, and the property each one toggles
   var toggling = {
@@ -1014,6 +2695,8 @@
     formatItalic: "italic",
     formatUnderline: "underline",
     formatStrikeThrough: "strikethrough",
+    formatSuperscript: "superscript",
+    formatSubscript: "subscript",
   };
 
   // the values of `align`, which `setParagraphStyle` carries
@@ -1042,6 +2725,25 @@
     return hex;
   }
 
+  /// The first family of a computed `font-family`, unquoted.
+  function familyOf(computed) {
+    var first = computed.split(",")[0].trim();
+    return first.replace(/^(["'])(.*)\1$/, "$2");
+  }
+
+  /// Where @p run sits against the baseline: `vertical-align` is not
+  /// inherited, so a wrapper up to the paragraph may state it.
+  function positionOf(run) {
+    var at = run;
+    for (; at !== null && at.tagName !== "X-P"; at = at.parentElement) {
+      var align = window.getComputedStyle(at).verticalAlign;
+      if (align === "super" || align === "sub") {
+        return align;
+      }
+    }
+    return "normal";
+  }
+
   /// The style @p run shows, as the wire spells it; computed, so what a
   /// wrapper or the paragraph gives it counts.
   function styleOf(run) {
@@ -1050,6 +2752,8 @@
     var lines = computed.textDecorationLine || computed.textDecoration || "";
     var px = parseFloat(computed.fontSize);
     return {
+      font: familyOf(computed.fontFamily),
+      position: positionOf(run),
       bold: weight === "bold" || weight === "bolder" || Number(weight) >= 600,
       italic: computed.fontStyle === "italic" || computed.fontStyle === "oblique",
       underline: lines.indexOf("underline") !== -1,
@@ -1130,7 +2834,9 @@
         css.textDecoration = lines.join(" ");
       }
     }
-    if (style.color !== undefined) {
+    if (style.color === null) {
+      css.removeProperty("color");
+    } else if (style.color !== undefined) {
       css.color = style.color;
     }
     if (style.highlight !== undefined) {
@@ -1142,6 +2848,13 @@
     }
     if (style.size !== undefined) {
       css.fontSize = style.size;
+    }
+    if (style.font !== undefined) {
+      css.fontFamily = '"' + style.font.replace(/["\\]/g, "\\$&") + '"';
+    }
+    if (style.position !== undefined) {
+      css.verticalAlign =
+        style.position === "normal" ? "baseline" : style.position;
     }
   }
 
@@ -1159,6 +2872,47 @@
     return all.slice(all.indexOf(from), all.indexOf(to) + 1);
   }
 
+  var numberFormats = [
+    "decimal",
+    "decimal_zero",
+    "letter_lower",
+    "letter_upper",
+    "roman_lower",
+    "roman_upper",
+  ];
+
+  /// Whether @p label is `{format}` of a number format or `{bullet}` of a
+  /// glyph.
+  function knownLabel(label) {
+    if (label === null || typeof label !== "object") {
+      return false;
+    }
+    var keys = Object.keys(label);
+    return (
+      keys.length === 1 &&
+      (keys[0] === "format"
+        ? numberFormats.indexOf(label.format) !== -1
+        : keys[0] === "bullet" &&
+          typeof label.bullet === "string" &&
+          label.bullet !== "")
+    );
+  }
+
+  /// The kind of list a label of @p label marks.
+  function kindOfLabel(label) {
+    return label.bullet !== undefined ? "unordered" : "ordered";
+  }
+
+  /// The kind of list @p paragraph is in once @p style's list change applies,
+  /// null where it is in none.
+  function kindAfter(paragraph, style) {
+    if (style.list !== undefined) {
+      return style.list;
+    }
+    var label = listLabelOf(paragraph);
+    return label === undefined ? null : kindOfLabel(label);
+  }
+
   /// Whether @p style names only properties the wire carries, and an
   /// `align` it knows.
   function knownStyle(style) {
@@ -1172,6 +2926,33 @@
           if (alignments.indexOf(style.align) === -1) {
             return false;
           }
+        } else if (key === "list") {
+          if ([null, "ordered", "unordered"].indexOf(style.list) === -1) {
+            return false;
+          }
+        } else if (key === "level") {
+          if (!Number.isInteger(style.level) || style.level < 0) {
+            return false;
+          }
+        } else if (key === "listStart") {
+          if (
+            style.listStart !== null &&
+            !(Number.isInteger(style.listStart) && style.listStart > 0)
+          ) {
+            return false;
+          }
+        } else if (key === "listLabel") {
+          if (!knownLabel(style.listLabel)) {
+            return false;
+          }
+        } else if (key === "position") {
+          if (["normal", "super", "sub"].indexOf(style.position) === -1) {
+            return false;
+          }
+        } else if (key === "font") {
+          if (typeof style.font !== "string" || style.font === "") {
+            return false;
+          }
         } else if (properties.indexOf(key) === -1) {
           return false;
         }
@@ -1181,11 +2962,17 @@
     return any;
   }
 
+  // the keys of `format` that a paragraph takes rather than its runs
+  var paragraphKeys = ["align", "list", "level", "listStart", "listLabel"];
+
   /// The run keys of @p style, or null where it has none.
   function textKeysOf(style) {
     var result = null;
     for (var key in style) {
-      if (Object.prototype.hasOwnProperty.call(style, key) && key !== "align") {
+      if (
+        Object.prototype.hasOwnProperty.call(style, key) &&
+        paragraphKeys.indexOf(key) === -1
+      ) {
         result = result || {};
         result[key] = style[key];
       }
@@ -1352,6 +3139,115 @@
     );
   }
 
+  /// The paragraphs a `format` of @p style's `list` or `level` changes: on a
+  /// collapsed caret in a list a list type switches the whole list. Null
+  /// where the core would refuse one of them; only the first needs checking,
+  /// as each after it follows the one before.
+  function listTargets(paragraphs, style, at) {
+    var first = listOf(paragraphs[0]);
+    if (typeof style.list === "string" && isCollapsed(at) && first !== null) {
+      return paragraphsOfList(paragraphs[0]);
+    }
+    if (
+      style.list === undefined &&
+      !paragraphs.every(function (each) {
+        return listOf(each) !== null;
+      })
+    ) {
+      return null;
+    }
+    if (style.level !== undefined && style.list !== null) {
+      var want = {
+        type: style.list || first.type,
+        level: style.level,
+      };
+      var definition = definitionFor(paragraphs[0], want);
+      if (
+        definition === null ||
+        definition.levels[style.level] === undefined ||
+        (style.level > 0 &&
+          deepestFor(paragraphs[0], definition.style) < style.level)
+      ) {
+        return null;
+      }
+    }
+    return paragraphs;
+  }
+
+  /// The list @p paragraph takes from @p style, a `format` of `list` or
+  /// `level`; undefined where it stays as it is. Without a level a paragraph
+  /// keeps its own, as deep as the item before it lets it go.
+  function listFor(paragraph, style) {
+    var current = listOf(paragraph);
+    if (style.list === null) {
+      return current === null ? undefined : null;
+    }
+    var type = style.list || current.type;
+    var level = style.level;
+    if (level === undefined) {
+      level = current === null ? 0 : current.level;
+      var definition = definitionFor(paragraph, { type: type, level: level });
+      level = Math.min(level, deepestFor(paragraph, definition.style));
+    }
+    if (current !== null && current.type === type && current.level === level) {
+      return undefined;
+    }
+    return { type: type, level: level };
+  }
+
+  /// Puts the selection back on @p at after its paragraphs moved.
+  function reselect(at) {
+    if (at.start.run !== null && at.end.run !== null) {
+      selectRange(at);
+    } else {
+      restore(at.start);
+    }
+  }
+
+  /// Moves the listed paragraphs @p paragraphs a level deeper, or higher
+  /// where @p delta is -1, out of their list from the top level: Tab and
+  /// Shift+Tab.
+  function shiftLevels(paragraphs, delta, at) {
+    gesture += 1;
+    var first = listOf(paragraphs[0]);
+    if (
+      delta > 0 &&
+      deepestFor(paragraphs[0], styleNameOf(topListOf(paragraphs[0]))) <
+        first.level + 1
+    ) {
+      refuse(null, "range", at);
+      return false;
+    }
+    paragraphs.forEach(function (paragraph) {
+      var current = listOf(paragraph);
+      if (current === null) {
+        return;
+      }
+      var level = current.level + delta;
+      var list = null;
+      if (level >= 0) {
+        // the list keeps its style, whatever kind that marks the level with
+        var definition = definitionOf(topListOf(paragraph));
+        var shown = definition === null ? undefined : definition.levels[level];
+        list = {
+          type:
+            shown === undefined
+              ? current.type
+              : isOrdered(shown.format)
+              ? "ordered"
+              : "unordered",
+          level: level,
+        };
+        if (current.style !== undefined) {
+          list.style = current.style;
+        }
+      }
+      perform(setParagraphList(paragraph, list));
+    });
+    reselect(at);
+    return true;
+  }
+
   /// States @p style on @p at, for a host's `format` and for a chord. A
   /// collapsed caret marks the word it sits in; at a word boundary, or in a
   /// paragraph holding no run, the mark waits for the next typed text.
@@ -1378,22 +3274,72 @@
     // every paragraph has to be nameable before any run is marked, or a
     // refusal would leave half a gesture on the page
     var paragraphs = [];
-    if (style.align !== undefined) {
+    var listed = style.list !== undefined || style.level !== undefined;
+    var restarting = style.listStart !== undefined;
+    var relabelling = style.listLabel !== undefined;
+    if (style.align !== undefined || listed || restarting || relabelling) {
       paragraphs = paragraphsAt(at);
       if (paragraphs === null) {
         refuse(null, "range", at);
         return false;
       }
     }
+    var targets = listed ? listTargets(paragraphs, style, at) : [];
+    // a restart along with a list change is checked where the change itself
+    // decides it: a bulleted or nested target, or none
+    if (
+      targets === null ||
+      (restarting &&
+        !listed &&
+        setListStart(paragraphs[0], style.listStart) === null) ||
+      (restarting &&
+        listed &&
+        (style.list === null ||
+          style.list === "unordered" ||
+          (style.level !== undefined && style.level !== 0))) ||
+      (relabelling &&
+        !listed &&
+        !paragraphs.every(function (paragraph) {
+          return setListLabel(paragraph, style.listLabel) !== null;
+        })) ||
+      (relabelling &&
+        listed &&
+        !paragraphs.every(function (paragraph) {
+          return kindAfter(paragraph, style) === kindOfLabel(style.listLabel);
+        }))
+    ) {
+      refuse(null, "range", at);
+      return false;
+    }
     var align = function () {
-      for (var i = 0; i < paragraphs.length; ++i) {
+      for (var i = 0; i < paragraphs.length && style.align !== undefined; ++i) {
         perform(setParagraphStyle(paragraphs[i], { align: style.align }));
+      }
+      targets.forEach(function (target) {
+        var list = listFor(target, style);
+        if (list !== undefined) {
+          perform(setParagraphList(target, list));
+        }
+      });
+      // where it restarts follows from the list the paragraph is now in
+      if (restarting) {
+        perform(setListStart(paragraphs[0], style.listStart));
+      }
+      // one step per level of a list style, which every list of it shows
+      for (var j = 0; j < paragraphs.length && relabelling; ++j) {
+        var shown = listLabelOf(paragraphs[j]);
+        if (JSON.stringify(shown) !== JSON.stringify(style.listLabel)) {
+          perform(setListLabel(paragraphs[j], style.listLabel));
+        }
       }
     };
 
     var text = textKeysOf(style);
     if (text === null) {
       align();
+      if (listed || restarting || relabelling) {
+        reselect(at);
+      }
       reportSelection(true);
       return true;
     }
@@ -1437,18 +3383,55 @@
       if (align !== null) {
         summary.align = align;
       }
+      var lists = paragraphs.map(listOf);
+      var same = function (key) {
+        return lists.every(function (list) {
+          return (list && list[key]) === (lists[0] && lists[0][key]);
+        });
+      };
+      if (same("type")) {
+        summary.list = lists[0] === null ? null : lists[0].type;
+        if (lists[0] !== null && same("level")) {
+          summary.level = lists[0].level;
+        }
+      }
+      if (
+        lists[0] !== null &&
+        lists[0].type === "ordered" &&
+        lists[0].level === 0
+      ) {
+        summary.listStart = listStartOf(paragraphs[0]);
+      }
+      var labels = paragraphs.map(function (paragraph) {
+        return JSON.stringify(listLabelOf(paragraph));
+      });
+      if (
+        lists[0] !== null &&
+        labels.every(function (label) {
+          return label === labels[0];
+        })
+      ) {
+        summary.listLabel = listLabelOf(paragraphs[0]);
+      }
     }
     return pendingApplies(at) ? merged(summary, pending) : summary;
   }
 
   /// Flips @p property at @p at; a mixed selection turns on, as Word does.
   function toggle(property, at) {
-    if (toggles.indexOf(property) === -1) {
+    var style = {};
+    if (listTypes[property] !== undefined) {
+      var type = listTypes[property];
+      style.list = shownAt(at).list === type ? null : type;
+    } else if (positions[property] !== undefined) {
+      var raised = shownAt(at).position === positions[property];
+      style.position = raised ? "normal" : positions[property];
+    } else if (toggles.indexOf(property) !== -1) {
+      style[property] = shownAt(at)[property] !== true;
+    } else {
       refuse(null, "unsupportedEdit", at);
       return false;
     }
-    var style = {};
-    style[property] = shownAt(at)[property] !== true;
     return format(style, at);
   }
 
@@ -1503,6 +3486,300 @@
   document.addEventListener("selectionchange", function () {
     reportSelection(false);
     markActiveFrame();
+    markSelectedFrame();
+  });
+
+  // ------------------------------------------------------------ frame boxes
+
+  // the properties the renderer writes a frame's box into, by `setFrameBox`
+  // key
+  var boxProperties = { x: "left", y: "top", width: "width", height: "height" };
+
+  /// States @p box, lengths by `setFrameBox` key, on @p frame.
+  function setFrameBox(frame, box) {
+    var from = {};
+    Object.keys(box).forEach(function (key) {
+      from[key] = frame.style[boxProperties[key]];
+    });
+    var assign = function (lengths) {
+      Object.keys(lengths).forEach(function (key) {
+        frame.style[boxProperties[key]] = lengths[key];
+      });
+    };
+    return {
+      ops: [{ op: "setFrameBox", id: idOf(frame), from: from, box: box }],
+      apply: function () {
+        assign(box);
+      },
+      revert: function () {
+        assign(from);
+      },
+    };
+  }
+
+  // the handles on the frame the selection holds whole, null for none
+  var handles = null;
+
+  /// Whether @p frame takes a place as well as a size: one the page places
+  /// itself, as on a slide, not one in the flow of the text.
+  function isPlaced(frame) {
+    return frame.style.position === "absolute";
+  }
+
+  /// Draws handles on the frame the selection holds whole, and takes them
+  /// off any other.
+  function markSelectedFrame() {
+    var whole = odr.editing.isEnabled() ? selectedWhole() : null;
+    var frame =
+      whole !== null && whole.tagName !== "BR" && whole.tagName !== "TABLE"
+        ? whole
+        : null;
+    if (handles !== null && handles.parentNode === frame) {
+      return;
+    }
+    if (handles !== null) {
+      handles.parentNode.removeChild(handles);
+      handles = null;
+    }
+    if (frame === null) {
+      return;
+    }
+    handles = document.createElement("div");
+    handles.className = "odr-frame-handles";
+    handles.setAttribute("contenteditable", "false");
+    var kinds = isPlaced(frame)
+      ? ["move", "nw", "n", "ne", "e", "se", "s", "sw", "w"]
+      : ["se"];
+    kinds.forEach(function (kind) {
+      var handle = document.createElement("div");
+      handle.className = "odr-frame-handle";
+      handle.setAttribute("data-odr-handle", kind);
+      handles.appendChild(handle);
+    });
+    frame.appendChild(handles);
+  }
+
+  // CSS pixels per unit of the lengths the renderer writes
+  var pixelsPer = {
+    px: 1,
+    in: 96,
+    cm: 96 / 2.54,
+    mm: 96 / 25.4,
+    q: 96 / 101.6,
+    pt: 96 / 72,
+    pc: 16,
+  };
+
+  /// The CSS @p length in pixels, @p fallback where it is no fixed one.
+  function pixels(length, fallback) {
+    var match = /^(-?[0-9.]+)([a-z]+)$/.exec(length);
+    return match !== null && pixelsPer[match[2]] !== undefined
+      ? parseFloat(match[1]) * pixelsPer[match[2]]
+      : fallback;
+  }
+
+  /// @p px CSS pixels in centimetres, as `setFrameBox` takes them.
+  function centimetres(px) {
+    return String(Math.round((px * 2540) / 96) / 1000) + "cm";
+  }
+
+  // A handle resizes the frame from its edge, the move layer of a placed
+  // frame moves it; the frame follows the pointer and the box is one edit,
+  // on release. A press on the move layer that does not move puts the caret
+  // where it was.
+  root.addEventListener("pointerdown", function (event) {
+    var kind =
+      handles !== null && event.button === 0
+        ? event.target.getAttribute("data-odr-handle")
+        : null;
+    if (kind === null || !handles.contains(event.target)) {
+      return;
+    }
+    event.preventDefault();
+    var frame = handles.parentNode;
+    // the box as the renderer wrote it, which layout rounds to pixels
+    var start = {
+      x: event.clientX,
+      y: event.clientY,
+      left: pixels(frame.style.left, frame.offsetLeft),
+      top: pixels(frame.style.top, frame.offsetTop),
+      width: pixels(frame.style.width, frame.offsetWidth),
+      height: pixels(frame.style.height, frame.offsetHeight),
+    };
+    var zoom = frame.getBoundingClientRect().width / start.width || 1;
+    var before = {};
+    Object.keys(boxProperties).forEach(function (key) {
+      before[key] = frame.style[boxProperties[key]];
+    });
+    var box = null;
+    var target = event.target;
+    try {
+      target.setPointerCapture(event.pointerId);
+    } catch (error) {
+      // a pointer the browser did not report, as a script dispatches one
+    }
+
+    var follow = function (moved) {
+      var dx = (moved.clientX - start.x) / zoom;
+      var dy = (moved.clientY - start.y) / zoom;
+      var left = start.left;
+      var top = start.top;
+      var width = start.width;
+      var height = start.height;
+      if (kind === "move") {
+        left += dx;
+        top += dy;
+      } else {
+        // a frame keeps at least a handle's breadth
+        if (/e/.test(kind)) {
+          width = Math.max(8, start.width + dx);
+        }
+        if (/w/.test(kind)) {
+          width = Math.max(8, start.width - dx);
+          left = start.left + start.width - width;
+        }
+        if (/s/.test(kind)) {
+          height = Math.max(8, start.height + dy);
+        }
+        if (/n/.test(kind)) {
+          height = Math.max(8, start.height - dy);
+          top = start.top + start.height - height;
+        }
+      }
+      box = {};
+      if (left !== start.left || top !== start.top) {
+        box.x = centimetres(left);
+        box.y = centimetres(top);
+      }
+      if (width !== start.width || height !== start.height) {
+        box.width = centimetres(width);
+        box.height = centimetres(height);
+      }
+      Object.keys(boxProperties).forEach(function (key) {
+        frame.style[boxProperties[key]] =
+          box[key] === undefined ? before[key] : box[key];
+      });
+    };
+    var release = function (ended) {
+      target.removeEventListener("pointermove", follow);
+      target.removeEventListener("pointerup", release);
+      target.removeEventListener("pointercancel", release);
+      Object.keys(boxProperties).forEach(function (key) {
+        frame.style[boxProperties[key]] = before[key];
+      });
+      var moved = box !== null && Object.keys(box).length > 0;
+      if (ended.type === "pointerup" && moved) {
+        gesture += 1;
+        if (odr.editing.scope() === "paragraph") {
+          refuse(null, "outOfScope", null);
+          return;
+        }
+        withView(function () {
+          perform(setFrameBox(addressed(idOf(frame)), box));
+        });
+        return;
+      }
+      if (ended.type === "pointerup" && kind === "move") {
+        handles.parentNode.removeChild(handles);
+        handles = null;
+        var at = document.caretRangeFromPoint
+          ? document.caretRangeFromPoint(ended.clientX, ended.clientY)
+          : null;
+        if (at !== null) {
+          window.getSelection().removeAllRanges();
+          window.getSelection().addRange(at);
+        }
+      }
+    };
+    target.addEventListener("pointermove", follow);
+    target.addEventListener("pointerup", release);
+    target.addEventListener("pointercancel", release);
+  });
+
+  // Escape in a text box on a slide selects the box, so Delete takes it
+  document.addEventListener("keydown", function (event) {
+    if (
+      event.key !== "Escape" ||
+      !odr.editing.isEnabled() ||
+      !odr.takesKeys("shortcuts")
+    ) {
+      return;
+    }
+    var frame = selectedIn("[data-odr-page] .odr-text-frame[data-odr-id]");
+    if (frame !== null) {
+      event.preventDefault();
+      selectWhole(frame);
+    }
+  });
+
+  // a press on a picture selects it whole, which a browser does not do
+  root.addEventListener("mousedown", function (event) {
+    if (!odr.editing.isEnabled() || event.button !== 0) {
+      return;
+    }
+    var picture = pictureOf(event.target, root);
+    if (picture !== null) {
+      event.preventDefault();
+      selectWhole(picture);
+    }
+  });
+
+  /// Puts the caret into the cell after @p cell, or before it with @p back;
+  /// past the last cell a row is added, as Word does.
+  function moveToCell(cell, back) {
+    var table = cell.closest("table");
+    var cells = [];
+    for (var r = 0; r < table.rows.length; ++r) {
+      cells.push.apply(cells, table.rows[r].cells);
+    }
+    var next = cells[cells.indexOf(cell) + (back ? -1 : 1)];
+    if (next === undefined) {
+      if (!back) {
+        tableGesture(true, true, { after: true });
+      }
+      return;
+    }
+    finishComposition();
+    withView(function () {
+      restore({ paragraph: next.querySelector("x-p"), run: null, offset: 0 });
+      return true;
+    });
+  }
+
+  // Tab and Shift+Tab move list items a level, and else from cell to cell;
+  // outside both Tab is the browser's
+  document.addEventListener("keydown", function (event) {
+    if (
+      event.key !== "Tab" ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      !odr.editing.isEnabled() ||
+      !odr.takesKeys("shortcuts")
+    ) {
+      return;
+    }
+    var at = rangeOf({});
+    var paragraphs = at === null ? null : paragraphsAt(at);
+    var list = paragraphs === null ? null : listOf(paragraphs[0]);
+    var cell = paragraphs === null ? null : paragraphs[0].closest("td");
+    if (list === null && cell === null) {
+      return;
+    }
+    event.preventDefault();
+    if (list === null) {
+      moveToCell(cell, event.shiftKey);
+      return;
+    }
+    if (outOfScope(at)) {
+      refuse(null, "outOfScope", at);
+      return;
+    }
+    finishComposition();
+    withView(function () {
+      recordWritten();
+      return shiftLevels(paragraphs, event.shiftKey ? -1 : 1, at);
+    });
   });
 
   // ----------------------------------------------------------------- frames
@@ -1709,12 +3986,7 @@
   function boundaryOf(range) {
     var from = paragraphOf(range.startContainer);
     var to = paragraphOf(range.endContainer);
-    if (from === null || to === null || from.nextElementSibling !== to) {
-      return null;
-    }
-    var last = runsOf(from).pop();
-    var first = runsOf(to)[0];
-    if (last === undefined || first === undefined) {
+    if (from === null || to === null || paragraphAfter(from) !== to) {
       return null;
     }
     var tail = pointAt(range.startContainer, range.startOffset, from);
@@ -1724,9 +3996,32 @@
     if (holdsContent(tail) || holdsContent(head)) {
       return null;
     }
+    return boundaryBetween(from, to);
+  }
+
+  /// Whether @p paragraph shows nothing but its marker and line box.
+  function showsNothing(paragraph) {
+    var all = gapOf(paragraph, null, null);
+    return (
+      !holdsContent(all) && all.cloneContents().querySelector("img") === null
+    );
+  }
+
+  /// The boundary between the paragraph @p from and the next, @p to. Either
+  /// may hold no run where it shows nothing, as Enter at a paragraph's end
+  /// leaves one; null where one holds content no run carries.
+  function boundaryBetween(from, to) {
+    var last = runsOf(from).pop();
+    var first = runsOf(to)[0];
+    if (
+      (last === undefined && !showsNothing(from)) ||
+      (first === undefined && !showsNothing(to))
+    ) {
+      return null;
+    }
     return boundary(
-      { run: last, paragraph: from },
-      { run: first, paragraph: to }
+      { run: last === undefined ? null : last, paragraph: from },
+      { run: first === undefined ? null : first, paragraph: to }
     );
   }
 
@@ -1839,10 +4134,45 @@
     }
     var start = placeOf(range.startContainer, range.startOffset, "start");
     var end = placeOf(range.endContainer, range.endOffset, "end");
+    var lineBreak = lineBreakIn(range);
+    if (lineBreak !== null) {
+      var beside = start !== null ? start : end;
+      return beside === null ? null : takingBreak(beside, lineBreak);
+    }
     if (start === null || end === null) {
       return null;
     }
     return { start: start, end: end };
+  }
+
+  /// The line break @p stated covers with nothing else a reader sees, as
+  /// Chrome states a delete key beside one; else null.
+  function lineBreakIn(stated) {
+    // an event states a `StaticRange`, which cannot clone what it covers
+    var range = document.createRange();
+    range.setStart(stated.startContainer, stated.startOffset);
+    range.setEnd(stated.endContainer, stated.endOffset);
+    var paragraph = paragraphOf(range.commonAncestorContainer);
+    if (paragraph === null || range.collapsed) {
+      return null;
+    }
+    var fragment = range.cloneContents();
+    if (fragment.textContent !== "") {
+      return null;
+    }
+    // a run the range only touches comes along as an empty copy
+    var shown = Array.prototype.filter.call(
+      fragment.querySelectorAll("[data-odr-id],img," + FIELD),
+      function (element) {
+        return element.nodeName !== "X-S" || element.textContent !== "";
+      }
+    );
+    if (shown.length !== 1 || shown[0].nodeName !== "BR") {
+      return null;
+    }
+    return breaksOf(paragraph).filter(function (lineBreak) {
+      return range.intersectsNode(lineBreak);
+    })[0];
   }
 
   // ------------------------------------------------------------------ edits
@@ -1854,12 +4184,25 @@
     var start = at.start;
     var end = at.end;
 
-    // the boundary alone goes, so what either paragraph holds moves with it
-    if (at.boundary === true) {
-      perform(mergeParagraph(start.paragraph));
+    if (at.lineBreak !== undefined) {
+      perform(removeElement(at.lineBreak));
       return text === ""
         ? start
         : replaceRange({ start: start, end: start }, text);
+    }
+
+    // the boundary alone goes, so what either paragraph holds moves with it
+    if (at.boundary === true) {
+      perform(mergeParagraph(start.paragraph));
+      // an empty paragraph took the runs of the next, so the caret opens them
+      var opened = runsOf(start.paragraph)[0];
+      var joined =
+        start.run === null && opened !== undefined
+          ? { run: opened, offset: 0, paragraph: start.paragraph }
+          : start;
+      return text === ""
+        ? joined
+        : replaceRange({ start: joined, end: joined }, text);
     }
 
     // Everything the range covers has to be expressible before any of it is
@@ -1931,8 +4274,14 @@
     removeRunsBetween(end.paragraph, null, end.run);
     perform(setRunText(end.run, tail));
 
+    // one in a list empties and merges, which takes its item along
     for (var i = 0; i < between.length; ++i) {
-      perform(removeElement(between[i]));
+      if (isListBox(between[i].parentElement)) {
+        removeRunsBetween(between[i], null, null);
+        perform(mergeParagraph(start.paragraph));
+      } else {
+        perform(removeElement(between[i]));
+      }
     }
     perform(mergeParagraph(start.paragraph));
 
@@ -1944,7 +4293,7 @@
   function onlyBoundary(start, end) {
     if (
       start.paragraph === end.paragraph ||
-      start.paragraph.nextElementSibling !== end.paragraph ||
+      paragraphAfter(start.paragraph) !== end.paragraph ||
       end.offset !== 0 ||
       start.offset < start.run.textContent.length
     ) {
@@ -1972,7 +4321,10 @@
     return Array.prototype.filter.call(
       paragraph.querySelectorAll("[data-odr-id]"),
       function (element) {
-        return element.tagName === "X-S" || removableWhole(element);
+        return (
+          (element.tagName === "X-S" || removableWhole(element)) &&
+          paragraphOf(element) === paragraph
+        );
       }
     );
   }
@@ -1993,14 +4345,16 @@
   var reachable = { "X-S": 1, A: 1, "X-P": 1, BR: 1, WBR: 1 };
 
   /// Whether a range can take @p element away whole: it carries an address, so
-  /// `removeElement` can name it, and holds no run to orphan. A picture is one;
-  /// a text box is not.
+  /// `removeElement` can name it, and holds no run to orphan. A picture is one,
+  /// and a comment, whose text no range from outside reaches; a text box is
+  /// not.
   function removableWhole(element) {
     return (
       element.getAttribute("data-odr-id") !== null &&
-      element.tagName !== "X-S" &&
-      element.tagName !== "X-P" &&
-      element.querySelector("x-s[data-odr-id]") === null
+      (element.tagName === "X-ANNOTATION" ||
+        (element.tagName !== "X-S" &&
+          element.tagName !== "X-P" &&
+          element.querySelector("x-s[data-odr-id]") === null))
     );
   }
 
@@ -2022,7 +4376,7 @@
 
   /// Whether @p element is text, or sits in something taken away whole.
   function reaches(element, fragment) {
-    if (reachable[element.tagName] === 1) {
+    if (reachable[element.tagName] === 1 || isListBox(element)) {
       return true;
     }
     for (var at = element; at !== null && at !== fragment; at = at.parentNode) {
@@ -2037,16 +4391,9 @@
   /// something that is not a paragraph lies between them - a table, or a
   /// drawing anchored beside them rather than inside one.
   function paragraphsBetween(first, last) {
-    if (first.parentNode !== last.parentNode) {
-      return null;
-    }
     var result = [];
-    for (
-      var at = first.nextElementSibling;
-      at !== null && at !== last;
-      at = at.nextElementSibling
-    ) {
-      if (at.tagName !== "X-P" || at.getAttribute("data-odr-id") === null) {
+    for (var at = paragraphAfter(first); at !== last; at = paragraphAfter(at)) {
+      if (at === null || at.getAttribute("data-odr-id") === null) {
         return null;
       }
       result.push(at);
@@ -2100,15 +4447,58 @@
     };
   }
 
-  /// Puts the caret where an edit left it; a paragraph holding no run has
-  /// nowhere but itself.
+  /// What the caret covers goes, and what `make(anchor, where)` makes goes
+  /// where it then sits, cutting the run there. Answers where the caret
+  /// lands: past it, which `after` names where no run follows.
+  function insertAt(at, make) {
+    var caret = replaceRange(at, "");
+    if (caret === null) {
+      return null;
+    }
+    var run = caret.run;
+    var paragraph = caret.paragraph;
+    var past = function (element) {
+      return { run: null, offset: 0, paragraph: paragraph, after: element };
+    };
+    if (run === null) {
+      return past(perform(make(paragraph, "parent")).element);
+    }
+    if (caret.offset === 0) {
+      perform(make(run, "before"));
+      return caret;
+    }
+    var text = run.textContent;
+    if (caret.offset < text.length) {
+      perform(setRunText(run, text.slice(0, caret.offset)));
+      var tail = perform(insertRun(run, "after", text.slice(caret.offset)));
+      perform(make(run, "after"));
+      return { run: tail.run, offset: 0, paragraph: paragraph };
+    }
+    var made = perform(make(run, "after"));
+    var next = runAfter(run);
+    return next !== null && next.paragraph === paragraph
+      ? { run: next.run, offset: 0, paragraph: paragraph }
+      : past(made.element);
+  }
+
+  /// Shift+Enter: a line break at the caret.
+  function breakLineAt(at) {
+    return insertAt(at, insertLineBreak);
+  }
+
+  /// Puts the caret where an edit left it: in a run, past a line break, or in
+  /// a paragraph holding no run, which has nowhere but itself.
   function restore(caret) {
     if (caret.run !== null) {
       placeCaret(caret.run, caret.offset);
       return;
     }
     var range = document.createRange();
-    range.setStart(caret.paragraph, 0);
+    if (caret.after !== undefined) {
+      range.setStartAfter(styledLineOf(caret.after) || caret.after);
+    } else {
+      range.setStart(caret.paragraph, 0);
+    }
     range.collapse(true);
     selectSource(range);
   }
@@ -2137,9 +4527,6 @@
     return "";
   }
 
-  // no operation carries a soft line break
-  var named = { insertLineBreak: "newLine" };
-
   // A delete whose range the browser did not state is one character, in the
   // direction the key names. The word and line deletes are not on this list:
   // guessing where a word ends would take away text the reader did not name.
@@ -2154,8 +4541,8 @@
     if (at > 0) {
       return { run: runs[at - 1], paragraph: paragraph };
     }
-    var previous = paragraph.previousElementSibling;
-    if (previous === null || previous.tagName !== "X-P") {
+    var previous = paragraphBefore(paragraph);
+    if (previous === null) {
       return null;
     }
     var before = runsOf(previous);
@@ -2171,24 +4558,68 @@
     if (at + 1 < runs.length) {
       return { run: runs[at + 1], paragraph: paragraph };
     }
-    var next = paragraph.nextElementSibling;
-    if (next === null || next.tagName !== "X-P") {
+    var next = paragraphAfter(paragraph);
+    if (next === null) {
       return null;
     }
     var after = runsOf(next);
     return after.length === 0 ? null : { run: after[0], paragraph: next };
   }
 
+  /// The line break between @p run and the run beside it on the
+  /// @p direction side, nearest to @p run; null where there is none.
+  function lineBreakBeside(run, direction) {
+    var gap = besideOf(run, direction);
+    var breaks = breaksOf(paragraphOf(run)).filter(function (lineBreak) {
+      return gap.intersectsNode(lineBreak);
+    });
+    return breaks.length === 0
+      ? null
+      : breaks[direction < 0 ? breaks.length - 1 : 0];
+  }
+
+  /// @p place with the line break @p lineBreak for a delete key to take.
+  function takingBreak(place, lineBreak) {
+    return { start: place, end: place, lineBreak: lineBreak };
+  }
+
   /// Grows a collapsed range by the one character a delete key takes, or by
-  /// the paragraph boundary it stands at - which merges and takes no
+  /// the line break or paragraph boundary it stands at - which takes no
   /// character. Null where there is nothing to take.
   function extendForDelete(at, direction) {
-    if (at.start.run !== at.end.run || at.start.offset !== at.end.offset) {
+    if (at.lineBreak !== undefined || !isCollapsed(at)) {
       return at;
     }
     var place = at.start;
     if (place.run === null) {
-      return null;
+      // past a line break no run follows
+      var trailing = direction < 0 ? trailingBreakOf(place.paragraph) : null;
+      if (trailing === null) {
+        // Backspace past content no run carries, a picture, is not the key's
+        if (direction < 0 && !showsNothing(place.paragraph)) {
+          return null;
+        }
+        var other =
+          direction < 0
+            ? paragraphBefore(place.paragraph)
+            : paragraphAfter(place.paragraph);
+        if (other === null) {
+          return null;
+        }
+        return direction < 0
+          ? boundaryBetween(other, place.paragraph)
+          : boundaryBetween(place.paragraph, other);
+      }
+      var last = runsOf(place.paragraph).pop();
+      var end =
+        last === undefined
+          ? place
+          : {
+              run: last,
+              offset: last.textContent.length,
+              paragraph: place.paragraph,
+            };
+      return takingBreak(end, trailing);
     }
     var step = function (run, offset, by) {
       return odr.editing.characterOffset(run.textContent, offset, by);
@@ -2203,6 +4634,10 @@
           },
           end: place,
         };
+      }
+      var lineBefore = lineBreakBeside(place.run, -1);
+      if (lineBefore !== null) {
+        return takingBreak(place, lineBefore);
       }
       // a field takes no character, and the one beyond it is not the key's
       if (holdsField(besideOf(place.run, -1))) {
@@ -2236,6 +4671,10 @@
         },
       };
     }
+    var lineAfter = lineBreakBeside(place.run, 1);
+    if (lineAfter !== null) {
+      return takingBreak(place, lineAfter);
+    }
     if (holdsField(besideOf(place.run, 1))) {
       return null;
     }
@@ -2259,7 +4698,7 @@
     return {
       start: {
         run: from.run,
-        offset: from.run.textContent.length,
+        offset: from.run === null ? 0 : from.run.textContent.length,
         paragraph: from.paragraph,
       },
       end: { run: to.run, offset: 0, paragraph: to.paragraph },
@@ -2544,6 +4983,15 @@
     }
 
     if (at === null) {
+      // a selected object goes with a delete and takes no text
+      var whole = selectedWhole();
+      if (whole !== null) {
+        event.preventDefault();
+        if (/^delete/.test(type)) {
+          removeWhole(whole);
+        }
+        return;
+      }
       refuse(event, "range", at);
       return;
     }
@@ -2553,6 +5001,19 @@
         refuse(event, "outOfScope", at);
         return;
       }
+      // Enter in an empty item ends the list there, as Word does
+      if (isCollapsed(at) && isBare(at.start.paragraph)) {
+        event.preventDefault();
+        var paragraph = at.start.paragraph;
+        // a nested one goes a level higher first
+        if (listOf(paragraph).level > 0) {
+          shiftLevels([paragraph], -1, at);
+          return;
+        }
+        perform(setParagraphList(paragraph, null));
+        restore({ paragraph: paragraph, run: null, offset: 0 });
+        return;
+      }
       var split = splitAt(at);
       if (split === null) {
         refuse(event, "range", at);
@@ -2560,6 +5021,21 @@
       }
       event.preventDefault();
       restore(split);
+      return;
+    }
+
+    if (type === "insertLineBreak") {
+      if (outOfScope(at)) {
+        refuse(event, "outOfScope", at);
+        return;
+      }
+      var broken = breakLineAt(at);
+      if (broken === null) {
+        refuse(event, "range", at);
+        return;
+      }
+      event.preventDefault();
+      restore(broken);
       return;
     }
 
@@ -2621,7 +5097,23 @@
 
     var text = replacing[type];
     if (text === undefined) {
-      refuse(event, named[type] || "unsupportedEdit", at);
+      refuse(event, "unsupportedEdit", at);
+      return;
+    }
+
+    // Backspace at the start of an item takes its marker away first
+    var opening = at.start.paragraph;
+    if (
+      type === "deleteContentBackward" &&
+      isCollapsed(at) &&
+      opening !== null &&
+      listOf(opening) !== null &&
+      (at.start.run === null ||
+        (at.start.offset === 0 && runsOf(opening)[0] === at.start.run))
+    ) {
+      event.preventDefault();
+      perform(setParagraphList(opening, null));
+      restore(at.start);
       return;
     }
 
@@ -2654,7 +5146,45 @@
       }
     }
     event.preventDefault();
-    restore(caret);
+    restore((type === "insertText" && listShortcut(caret)) || caret);
+  }
+
+  // a marker that a space typed after it, at a paragraph's start, makes a list
+  var listMarkers = {
+    "-": "unordered",
+    "*": "unordered",
+    "1.": "ordered",
+    "1)": "ordered",
+  };
+
+  /// Makes the paragraph a list item where @p caret follows a marker and the
+  /// space just typed after it, as markdown and Word do, and answers the
+  /// caret then; null where it does not. Undo brings the marker back.
+  function listShortcut(caret) {
+    var paragraph = caret.paragraph;
+    if (
+      caret.run === null ||
+      listOf(paragraph) !== null ||
+      runsOf(paragraph)[0] !== caret.run ||
+      !odr.takesKeys("shortcuts") ||
+      odr.editing.scope() === "paragraph"
+    ) {
+      return null;
+    }
+    var typed = caret.run.textContent.slice(0, caret.offset);
+    var type = listMarkers[typed.slice(0, -1)];
+    var at = { start: caret, end: caret };
+    if (
+      typed.slice(-1) !== " " ||
+      type === undefined ||
+      listTargets([paragraph], { list: type }, at) === null ||
+      !format({ list: type }, at)
+    ) {
+      return null;
+    }
+    // in the gesture `format` opened, so one undo takes both back
+    var marker = { run: caret.run, offset: 0, paragraph: paragraph };
+    return replaceRange({ start: marker, end: caret }, "");
   }
 
   /// A paste is its lines: the first replaces the selection, each one after
@@ -3079,12 +5609,360 @@
     return frame !== null && removableWhole(frame) ? frame : null;
   }
 
+  /// The object @p range holds and nothing else: a picture, a frame on a
+  /// slide or a table, which takes along the frame it is all of, as
+  /// `Document::remove` does; null for any other range.
+  function wholeIn(range) {
+    var picture = frameOf(range);
+    if (picture !== null) {
+      return picture;
+    }
+    var node = range.startContainer;
+    var element = node.childNodes[range.startOffset];
+    if (
+      range.endContainer !== node ||
+      range.endOffset !== range.startOffset + 1 ||
+      element === undefined ||
+      element.nodeType !== 1 ||
+      element.getAttribute("data-odr-id") === null ||
+      element.tagName === "X-S" ||
+      element.tagName === "X-P"
+    ) {
+      return null;
+    }
+    var frame = element.parentElement;
+    var held = Array.prototype.filter.call(frame.children, function (child) {
+      return child !== handles;
+    });
+    return frame.getAttribute("data-odr-id") !== null &&
+      frame.tagName !== "X-P" &&
+      held.length === 1
+      ? frame
+      : element;
+  }
+
+  /// What the local selection holds whole, null for none.
+  function selectedWhole() {
+    var selection = window.getSelection();
+    if (selection === null || selection.isCollapsed) {
+      return null;
+    }
+    var view = viewAdapter();
+    var range = selection.getRangeAt(0);
+    range = view ? view.inputRange(range) : range;
+    return range ? wholeIn(range) : null;
+  }
+
+  /// Selects @p element whole, so Delete takes it away.
+  function selectWhole(element) {
+    var range = document.createRange();
+    range.selectNode(element);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+  }
+
+  /// Removes @p element, which the selection holds whole.
+  function removeWhole(element) {
+    gesture += 1;
+    if (!odr.editing.isEnabled()) {
+      refuse(null, "readOnly", null);
+      return false;
+    }
+    if (odr.editing.scope() === "paragraph") {
+      refuse(null, "outOfScope", null);
+      return false;
+    }
+    var parent = element.parentNode;
+    var index = Array.prototype.indexOf.call(parent.childNodes, element);
+    perform(removeElement(element));
+    var caret = document.createRange();
+    caret.setStart(parent, index);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(caret);
+    reportSelection(true);
+    return true;
+  }
+
+  /// The element the selection starts in that matches @p selector, null for
+  /// none in the document.
+  function selectedIn(selector) {
+    var selection = window.getSelection();
+    var node = selection === null ? null : selection.anchorNode;
+    var element =
+      node === null || node.nodeType === 1 ? node : node.parentElement;
+    var found = element === null ? null : element.closest(selector);
+    return found !== null && root.contains(found) ? found : null;
+  }
+
+  /// Removes the table the caret is in, with the frame it is all of.
+  function removeTable() {
+    finishComposition();
+    var table = selectedIn("table[data-odr-id]");
+    if (table === null) {
+      refuse(null, "range", null);
+      return false;
+    }
+    var range = document.createRange();
+    range.selectNode(table);
+    return removeWhole(wholeIn(range));
+  }
+
+  var IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif"];
+  /// 10 MiB, base64-encoded, as core takes it
+  var IMAGE_DATA_LIMIT = Math.floor((10 * 1024 * 1024) / 3) * 4;
+
+  /// A picture of @p request `{data, type, width, height}`, `data` base64 and
+  /// the lengths CSS in a fixed unit: in a document of pages, on the
+  /// `page`-th or `gesturePage`, at `x` and `y` or in its middle; in text, at
+  /// the caret, in place of what it covers.
+  function insertPicture(request) {
+    var detail = { type: request.type === undefined ? null : request.type };
+    if (!structureAllowed(detail)) {
+      return false;
+    }
+    var valid =
+      typeof request.data === "string" &&
+      request.data !== "" &&
+      request.data.length <= IMAGE_DATA_LIMIT &&
+      IMAGE_TYPES.indexOf(request.type) !== -1 &&
+      [request.width, request.height].every(function (length) {
+        return typeof length === "string" && FIXED_LENGTH.test(length);
+      }) &&
+      parseFloat(request.width) > 0 &&
+      parseFloat(request.height) > 0;
+    if (!valid) {
+      odr.editing.refuse("unsupportedEdit", detail);
+      return false;
+    }
+    var image = {
+      data: request.data,
+      type: request.type,
+      width: request.width,
+      height: request.height,
+    };
+
+    if (request.page !== undefined || pages().length > 0) {
+      var page =
+        request.page === undefined ? gesturePage() : pages()[request.page];
+      if (page === null || page === undefined) {
+        odr.editing.refuse("unsupportedEdit", detail);
+        return false;
+      }
+      // in the middle of the page by default
+      var centred = function (side) {
+        var free =
+          parseFloat(getComputedStyle(page)[side]) - pixels(image[side], 0);
+        return centimetres(Math.max(free / 2, 0));
+      };
+      image.x = request.x === undefined ? centred("width") : request.x;
+      image.y = request.y === undefined ? centred("height") : request.y;
+      if (![image.x, image.y].every(function (length) {
+        return typeof length === "string" && FIXED_LENGTH.test(length);
+      })) {
+        odr.editing.refuse("unsupportedEdit", detail);
+        return false;
+      }
+      gesture += 1;
+      var placed = perform(placeImage(page, image));
+      selectWhole(placed.element);
+      return true;
+    }
+
+    var at = rangeOf({});
+    if (at === null || outOfScope(at)) {
+      refuse(null, at === null ? "range" : "outOfScope", at);
+      return false;
+    }
+    gesture += 1;
+    var caret = insertAt(at, function (anchor, where) {
+      return insertImage(anchor, where, image);
+    });
+    if (caret === null) {
+      refuse(null, "range", at);
+      return false;
+    }
+    restore(caret);
+    return true;
+  }
+
+  /// A comment of @p request `{text, author}` at the caret, dated now; text
+  /// pages only.
+  function insertComment(request) {
+    var detail = {};
+    if (!structureAllowed(detail)) {
+      return false;
+    }
+    var text = request.text === undefined ? "" : request.text;
+    var author = request.author === undefined ? "" : request.author;
+    if (
+      typeof text !== "string" ||
+      typeof author !== "string" ||
+      // one run, as the page names it
+      /[\r\n\t]/.test(text) ||
+      selectedPage() !== null
+    ) {
+      odr.editing.refuse("unsupportedEdit", detail);
+      return false;
+    }
+    var at = rangeOf({});
+    if (at === null || outOfScope(at)) {
+      refuse(null, at === null ? "range" : "outOfScope", at);
+      return false;
+    }
+    var note = {
+      author: author,
+      date: new Date().toISOString().slice(0, 19) + "Z",
+      text: text,
+    };
+    gesture += 1;
+    var caret = insertAt(at, function (anchor, where) {
+      return insertAnnotation(anchor, where, note);
+    });
+    if (caret === null) {
+      refuse(null, "range", at);
+      return false;
+    }
+    restore(caret);
+    return true;
+  }
+
+  /// A table of @p request `{rows, columns}` (2 by 2) at the caret, as Word
+  /// puts one: before the paragraph the caret opens, else before the half a
+  /// split there leaves after it; the caret goes into its first cell. Only
+  /// the body takes one.
+  /// Inserts rows (@p rows) or columns, `request.count` of them (1 by
+  /// default), before the caret's cell or after it with `request.after`; or
+  /// removes the rows or columns the caret's cell spans.
+  function tableGesture(rows, inserts, request) {
+    finishComposition();
+    return withView(function () {
+      recordWritten();
+      request = request || {};
+      var count = request.count === undefined ? 1 : request.count;
+      var detail = { rows: rows, count: count };
+      if (!structureAllowed(detail)) {
+        return false;
+      }
+      var at = rangeOf({});
+      var paragraph = at === null ? null : at.start.paragraph;
+      var cell = paragraph === null ? null : paragraph.closest("td");
+      var table = cell === null ? null : cell.closest("table");
+      var grid =
+        table === null ||
+        !table.hasAttribute("data-odr-id") ||
+        table.closest("[data-odr-page]") !== null
+          ? null
+          : tableGrid(table);
+      var limit = rows ? 1000 : 63;
+      if (
+        grid === null ||
+        typeof count !== "number" ||
+        count !== Math.floor(count) ||
+        count < 1 ||
+        (inserts && count > limit - (rows ? grid.length : grid[0].length))
+      ) {
+        odr.editing.refuse("unsupportedEdit", detail);
+        return false;
+      }
+      var row = null;
+      var column = null;
+      grid.forEach(function (line, r) {
+        line.forEach(function (owner, c) {
+          if (row === null && owner.cell === cell) {
+            row = r;
+            column = c;
+          }
+        });
+      });
+      var start = rows ? row : column;
+      var span = rows ? cell.rowSpan : cell.colSpan;
+      var step = inserts
+        ? (rows ? insertRowsAt : insertColumnsAt)(
+            table,
+            request.after ? start + span : start,
+            count
+          )
+        : deleteCellsAt(table, rows, start, span);
+      if (step === null) {
+        odr.editing.refuse("unsupportedEdit", detail);
+        return false;
+      }
+      gesture += 1;
+      perform(step);
+      var made = step.ops[0].paragraphs;
+      var landing = null;
+      if (!inserts) {
+        grid = tableGrid(table);
+        landing = grid[Math.min(row, grid.length - 1)][
+          Math.min(column, grid[0].length - 1)
+        ].cell.querySelector("x-p");
+      } else {
+        landing = made.length > 0 ? byId(made[0]) : cell.querySelector("x-p");
+      }
+      restore({ paragraph: landing, run: null, offset: 0 });
+      return true;
+    });
+  }
+
+  function insertTable(request) {
+    var rows = request.rows === undefined ? 2 : request.rows;
+    var columns = request.columns === undefined ? 2 : request.columns;
+    var detail = { rows: rows, columns: columns };
+    if (!structureAllowed(detail)) {
+      return false;
+    }
+    var counts = [
+      [rows, 1000],
+      [columns, 63],
+    ];
+    var at = rangeOf({});
+    var paragraph = at === null ? null : at.start.paragraph;
+    if (
+      !counts.every(function (count) {
+        return (
+          typeof count[0] === "number" &&
+          count[0] === Math.floor(count[0]) &&
+          count[0] >= 1 &&
+          count[0] <= count[1]
+        );
+      }) ||
+      paragraph === null ||
+      listOf(paragraph) !== null ||
+      paragraph.closest("td, [data-odr-page], .odr-text-frame") !== null
+    ) {
+      odr.editing.refuse("unsupportedEdit", detail);
+      return false;
+    }
+    gesture += 1;
+    var runs = runsOf(paragraph);
+    var opens =
+      isCollapsed(at) &&
+      (at.start.run === null ||
+        (at.start.run === runs[0] && at.start.offset === 0));
+    var before = opens ? paragraph : null;
+    if (before === null) {
+      var split = splitAt(at);
+      if (split === null) {
+        refuse(null, "range", at);
+        return false;
+      }
+      before = split.paragraph;
+    }
+    var made = perform(insertTableBefore(before, rows, columns));
+    restore({
+      paragraph: made.element.querySelector("x-p"),
+      run: null,
+      offset: 0,
+    });
+    return true;
+  }
+
   /// The local selection in the text, or a frame, null for neither.
   function selectionInText(selection) {
     if (!selection.isCollapsed) {
       var view = viewAdapter();
       var range = view ? view.inputRange(selection.getRangeAt(0)) : selection.getRangeAt(0);
-      var frame = range ? frameOf(range) : null;
+      var frame = range ? wholeIn(range) : null;
       if (frame !== null) {
         return { frame: idOf(frame) };
       }
@@ -3329,6 +6207,40 @@
     insertTextBox: insertTextBox,
     removeSlide: removeSlide,
     moveSlide: moveSlide,
+    removeTable: removeTable,
+    insertTable: function (request) {
+      finishComposition();
+      return withView(function () {
+        recordWritten();
+        return insertTable(request || {});
+      });
+    },
+    insertTableRow: function (request) {
+      return tableGesture(true, true, request);
+    },
+    removeTableRow: function () {
+      return tableGesture(true, false, {});
+    },
+    insertTableColumn: function (request) {
+      return tableGesture(false, true, request);
+    },
+    removeTableColumn: function () {
+      return tableGesture(false, false, {});
+    },
+    insertImage: function (request) {
+      finishComposition();
+      return withView(function () {
+        recordWritten();
+        return insertPicture(request || {});
+      });
+    },
+    insertComment: function (request) {
+      finishComposition();
+      return withView(function () {
+        recordWritten();
+        return insertComment(request || {});
+      });
+    },
     format: function (style) {
       finishComposition();
       return withView(function () {
@@ -3394,13 +6306,20 @@
         }
         var given = undone[undone.length - 1].gesture;
         var steps = [];
+        var at = undone.length - 1;
+        for (; at >= 0 && undone[at].gesture === given; --at) {
+          steps.push(undone[at]);
+        }
+        var again = odr.editing.isConnected() ? redoOf(steps) : [];
+        if (again === null) {
+          odr.editing.refuse("unsupportedEdit", null);
+          return false;
+        }
         while (undone.length > 0 && undone[undone.length - 1].gesture === given) {
           var step = undone.pop();
           step.apply();
           done.push(step);
-          steps.push(step);
         }
-        var again = redoOf(steps);
         remember(odr.editing.submit(again), again, function () {
           for (var i = steps.length - 1; i >= 0; --i) {
             steps[i].revert();

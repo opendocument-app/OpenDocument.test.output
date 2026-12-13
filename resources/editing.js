@@ -100,6 +100,14 @@
 
   // the page's wasm module, a promise once something asked for it
   var module = null;
+  // V8 before Chrome 74 computes the module's sign extension wrong at times,
+  // and crashes on a build without it
+  var chrome = /\bChrome\/(\d+)\./.exec(navigator.userAgent);
+  var oldEngine = chrome !== null && Number(chrome[1]) < 74;
+
+  function runsModule() {
+    return !oldEngine && typeof window.createOdrPage === "function";
+  }
 
   function send() {
     if (connection.inFlight !== null || connection.queue.length === 0) {
@@ -455,16 +463,28 @@
     if (message.client === connection.client) {
       return true;
     }
+    var pending = connection.ahead.get(message.client);
+    if (message.seq <= connection.presenceSeen.get(message.client) ||
+        (pending !== undefined && message.seq <= pending.seq)) {
+      return true;
+    }
     var peer = peers.get(message.client);
     if (message.selection === null) {
       // an update that waited for a revision must not bring it back
+      connection.presenceSeen.set(
+        message.client,
+        message.seq === undefined
+          ? Math.max(connection.presenceSeen.get(message.client) || 0,
+                     pending === undefined ? 0 : pending.seq)
+          : message.seq
+      );
       connection.ahead.delete(message.client);
       if (peers.delete(message.client)) {
         schedulePeers();
       }
       return true;
     }
-    if (peer !== undefined && (message.seq <= peer.seq || message.base < peer.movedAt)) {
+    if (peer !== undefined && message.base < peer.movedAt) {
       return true;
     }
     if (message.base > connection.revision) {
@@ -477,7 +497,8 @@
       peer = { client: message.client, movedAt: -1 };
       peers.set(message.client, peer);
     }
-    peer.seq = message.seq;
+    connection.presenceSeen.set(message.client, message.seq);
+    connection.ahead.delete(message.client);
     peer.name = typeof message.name === "string" ? message.name : "";
     // the color goes into a stylesheet
     peer.color =
@@ -636,6 +657,10 @@
         });
       // a sheet's cell styles, which `StyleRegistry` writes as `.c0.c0.c0`
       document.querySelectorAll("style").forEach(function (element) {
+        // old WebViews give some elements no sheet
+        if (element.sheet === null) {
+          return;
+        }
         Array.prototype.forEach.call(element.sheet.cssRules, function (rule) {
           if (/^(\.\w+)\1\1$/.test(rule.selectorText || "")) {
             read(rule.style);
@@ -660,18 +685,20 @@
     },
 
     /// Formats the selection; false if refused. Text accepts `bold`, `italic`,
-    /// `underline`, `strikethrough` (booleans), `size` (e.g. `14pt`), `color`
-    /// and `highlight`. Paragraphs/cells accept `align`: left, center, right,
+    /// `underline`, `strikethrough` (booleans), `size` (e.g. `14pt`), `color`,
+    /// `highlight`, `font` (a family name) and `position` (`normal`, `super`
+    /// or `sub`). Paragraphs/cells accept `align`: left, center, right,
     /// justify, or null for cell-type alignment. Cells accept `fill`.
-    /// Colors use `#rrggbb`; null clears highlight/fill.
+    /// Colors use `#rrggbb`; null clears highlight/fill and sets text colour
+    /// back to automatic.
     format: function (style) {
       return delegate("format", style);
     },
 
-    /// Flips `bold`, `italic`, `underline` or `strikethrough` on the
-    /// selection; a mixed selection turns on. On a collapsed caret at a word
-    /// boundary the mark waits for the next typed text, and
-    /// `onSelectionChange` shows it meanwhile.
+    /// Flips `bold`, `italic`, `underline`, `strikethrough`, `superscript` or
+    /// `subscript` on the selection; a mixed selection turns on. On a
+    /// collapsed caret at a word boundary the mark waits for the next typed
+    /// text, and `onSelectionChange` shows it meanwhile.
     toggle: function (property) {
       return delegate("toggle", property);
     },
@@ -705,6 +732,55 @@
       return delegate("insertTextBox", request || {});
     },
 
+    /// Inserts a picture: `data` base64 of at most 10 MiB, `type`
+    /// `image/png`, `image/jpeg` or `image/gif`, `width` and `height` as
+    /// `insertTextBox` takes them. On a slide or drawing page it goes on the
+    /// `page`-th page, else the selected one, at `x` and `y`, else in the
+    /// middle; in text, at the caret. False where refused.
+    insertImage: function (request) {
+      return delegate("insertImage", request || {});
+    },
+
+    /// Inserts a comment holding `text`, one line without tabs, by `author`,
+    /// dated now, at the caret of a text page; a selection is replaced first.
+    /// Its text then edits in its popover; the selection or Backspace takes
+    /// it away. False where refused.
+    insertComment: function (request) {
+      return delegate("insertComment", request || {});
+    },
+
+    /// Inserts a table of `rows` by `columns` (2 by 2) at the caret in the
+    /// body: before the paragraph the caret opens, else splitting it there.
+    /// False where refused.
+    insertTable: function (request) {
+      return delegate("insertTable", request || {});
+    },
+
+    /// Inserts `count` (1) rows above the caret's cell, below it with
+    /// `after`. A merge the new rows fall into grows over them. False where
+    /// refused.
+    insertTableRow: function (request) {
+      return delegate("insertTableRow", request || {});
+    },
+
+    /// Removes the rows the caret's cell spans; refused where a merge starts
+    /// in them and reaches past, or they are all the table has. A delete
+    /// cannot be taken back once the page is connected.
+    removeTableRow: function () {
+      return delegate("removeTableRow");
+    },
+
+    /// `insertTableRow` for columns, left of the caret's cell or right of it
+    /// with `after`.
+    insertTableColumn: function (request) {
+      return delegate("insertTableColumn", request || {});
+    },
+
+    /// `removeTableRow` for columns.
+    removeTableColumn: function () {
+      return delegate("removeTableColumn");
+    },
+
     /// Removes the `page`-th slide, else the selected one, else the current
     /// one. False where refused.
     removeSlide: function (request) {
@@ -716,6 +792,12 @@
     /// refused.
     moveSlide: function (request) {
       return delegate("moveSlide", request || {});
+    },
+
+    /// Removes the table the caret is in, with the frame it is all of. False
+    /// where refused.
+    removeTable: function () {
+      return delegate("removeTable", {});
     },
 
     /// The names of the workbook's sheets, in order; empty where the page does
@@ -873,7 +955,11 @@
         // what the host was last told, as JSON: a page with no selection
         // says nothing
         presence: "null",
-        presenceSeq: 0,
+        // from the clock, so a page that reconnects or reloads under its
+        // client id goes on past what the others saw of it
+        presenceSeq: Date.now(),
+        // includes departures, so a delayed update cannot bring a peer back
+        presenceSeen: new Map(),
         ahead: new Map(),
       };
       var connected = connection;
@@ -933,11 +1019,15 @@
       return following === null || peers.has(following);
     },
 
+    /// Whether the page computes with its wasm module: false where it carries
+    /// none, or where the browser is older than Chrome 74.
+    hasModule: runsModule,
+
     /// The page's wasm module, which holds the formula evaluator and the op
-    /// transform: a promise, loaded on first ask, or null where the page
-    /// carries none.
+    /// transform: a promise, loaded on first ask, or null where
+    /// `hasModule()` is false.
     module: function () {
-      if (module === null && typeof window.createOdrPage === "function") {
+      if (module === null && runsModule()) {
         module = window.createOdrPage();
       }
       return module;

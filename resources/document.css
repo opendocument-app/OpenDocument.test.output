@@ -21,7 +21,20 @@ x-s{display:inline;white-space-collapse:preserve;tab-size:.5in}
    in says what it is for over its first paragraph, taking no room. */
 @media screen{.odr-editing .odr-text-frame{outline:1px dashed rgba(128,128,128,.8);outline-offset:-1px}
 .odr-editing .odr-text-frame-active{outline-style:solid}
-.odr-editing .odr-text-frame-empty:not(.odr-text-frame-active)>x-p:first-of-type::before{content:var(--odr-frame-prompt,"Add text");position:absolute;left:0;right:0;color:rgba(128,128,128,.9);pointer-events:none}}
+.odr-editing .odr-text-frame-empty:not(.odr-text-frame-active)>x-p:first-of-type::before{content:var(--odr-frame-prompt,"Add text");position:absolute;left:0;right:0;color:rgba(128,128,128,.9);pointer-events:none}
+/* The handles of a frame selected whole: its edges resize it, and on a frame
+   the page places, a layer over it moves it. */
+.odr-frame-handles{position:absolute;inset:0;outline:1px solid #1a73e8;pointer-events:none;user-select:none}
+.odr-frame-handle{position:absolute;width:9px;height:9px;margin:-5px;box-sizing:border-box;background:#fff;border:1px solid #1a73e8;pointer-events:auto;touch-action:none}
+.odr-frame-handle[data-odr-handle=move]{inset:0;width:auto;height:auto;margin:0;background:none;border:0;cursor:move}
+.odr-frame-handle[data-odr-handle=nw]{left:0;top:0;cursor:nwse-resize}
+.odr-frame-handle[data-odr-handle=n]{left:50%;top:0;cursor:ns-resize}
+.odr-frame-handle[data-odr-handle=ne]{left:100%;top:0;cursor:nesw-resize}
+.odr-frame-handle[data-odr-handle=e]{left:100%;top:50%;cursor:ew-resize}
+.odr-frame-handle[data-odr-handle=se]{left:100%;top:100%;cursor:nwse-resize}
+.odr-frame-handle[data-odr-handle=s]{left:50%;top:100%;cursor:ns-resize}
+.odr-frame-handle[data-odr-handle=sw]{left:0;top:100%;cursor:nesw-resize}
+.odr-frame-handle[data-odr-handle=w]{left:0;top:50%;cursor:ew-resize}}
 .odr-background{padding:0;background:#525659}
 /* The page column, sized to the widest page so pages of differing width centre
    against each other, not against the viewport. The page's side margin is part
@@ -54,6 +67,10 @@ x-s{display:inline;white-space-collapse:preserve;tab-size:.5in}
 .odr-pagination-column{display:none}
 .odr-pagination-active>.odr-pagination-column{display:flex}
 .odr-pagination-original[hidden]{display:none!important}
+/* Hidden until the first pages are laid out at their fit; the delay stands in
+   for a script that never runs. */
+[data-odr-pagination=true]:not(.odr-pagination-shown){visibility:hidden;animation:odr-pagination-shown 0s 5s forwards}
+@keyframes odr-pagination-shown{to{visibility:visible}}
 .odr-pagination-page{width:210mm;height:297mm;flex:none;box-sizing:border-box}
 .odr-pagination-inner{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .odr-pagination-body{display:flow-root;flex:1;min-height:0}
@@ -65,3 +82,10 @@ x-s{display:inline;white-space-collapse:preserve;tab-size:.5in}
 .odr-pagination-animate .odr-pagination-page{animation:odr-page-appear .16s ease-out}
 @keyframes odr-page-appear{from{opacity:.5;translate:0 4px}to{opacity:1;translate:0 0}}
 }
+/* A comment: a marker in the text, the comment shown while it is hovered or
+   focused. */
+x-annotation{position:relative;display:inline-block;width:.8em;height:.8em;margin:0 .1em;vertical-align:super;background:#f2c94c;border-radius:.2em .2em .2em 0;cursor:default}
+x-annotation>aside{display:none;position:absolute;z-index:10;top:100%;left:0;width:16em;padding:.4em .6em;background:#fff8c4;border:1px solid #d9c25a;box-shadow:0 2px 6px rgba(0,0,0,.2);color:#000;font:10pt/1.3 sans-serif;text-align:left;text-indent:0;white-space:normal;cursor:auto}
+x-annotation:hover>aside,x-annotation:focus-within>aside{display:block}
+.odr-annotation-head{font-weight:bold;margin-bottom:.2em}
+@media print{x-annotation{display:none}}
