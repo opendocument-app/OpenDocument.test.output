@@ -1,3 +1,4 @@
+
 // The sheet's editor, attached to `odr.editing`: the cell overlay, the locks,
 // the `setCell` and `setCellStyle` ops. The mode itself is `editing.js`.
 // Every sheet of the page gets the editor below to itself. One history holds
