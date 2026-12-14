@@ -12,6 +12,8 @@
   // what `undo` took, newest last; any other change drops it
   var undone = [];
   var nextId = 1;
+  // what `setStamp` holds: strokes moved to the origin, and their extent
+  var stamp = null;
 
   function copyArrays(value) {
     return Array.isArray(value) ? value.map(copyArrays) : value;
@@ -33,6 +35,8 @@
     inkPointerTypes: null,
     touchAction: "none",
     overscrollBehavior: "contain",
+    /// The width in points a stamp takes where a tap places it.
+    stampWidth: 144,
   };
 
   /// Raised as the pending count changes, as `{count, canRedo}`; a stroke
@@ -101,13 +105,41 @@
     return drawn && drawn.width && raw.width ? raw.width / drawn.width : 1;
   }
 
-  /// A layout point to page-box points (y-down, the unit the overlay draws
-  /// in). The page box is laid out in inches, so its own layout width in css
-  /// pixels gives the scale a zoom transform is applied on top of.
-  function toBox(page, x, y) {
+  /// What a page's content and overlays sit in, which `rotatePage` turns.
+  function frameOf(page) {
+    return page.querySelector(":scope > .pc") || page;
+  }
+
+  /// Quarter turns clockwise `rotatePage` gave the page.
+  function turnOf(page) {
+    return +page.getAttribute("data-odr-turn") || 0;
+  }
+
+  /// A layout point to page-box points of the page as shown. The page box is
+  /// laid out in inches, so its own layout width in css pixels gives the
+  /// scale a zoom transform is applied on top of.
+  function toShown(page, x, y) {
     var rect = page.getBoundingClientRect();
     var zoom = page.offsetWidth ? rect.width / page.offsetWidth : 1;
     return [((x - rect.left) / zoom) * 0.75, ((y - rect.top) / zoom) * 0.75];
+  }
+
+  /// Page-box points of the page as shown to those of the page as rendered
+  /// (y-down, the unit the overlay draws in), undoing a turn made here.
+  function unturn(page, p) {
+    var frame = frameOf(page);
+    var w = frame.offsetWidth * 0.75;
+    var h = frame.offsetHeight * 0.75;
+    return [
+      [p[0], p[1]],
+      [p[1], h - p[0]],
+      [w - p[0], h - p[1]],
+      [w - p[1], p[0]],
+    ][turnOf(page)];
+  }
+
+  function toBox(page, x, y) {
+    return unturn(page, toShown(page, x, y));
   }
 
   /// Page-box points to pdf user space, through the page's own inverse.
@@ -120,16 +152,17 @@
   /// text through, and a normal one for the marks drawn on top of it.
   function overlay(page, multiply) {
     var name = multiply ? "an an-m" : "an";
-    var svg = page.querySelector(':scope > svg[class="' + name + '"]');
+    var frame = frameOf(page);
+    var svg = frame.querySelector(':scope > svg[class="' + name + '"]');
     if (!svg) {
       svg = document.createElementNS(SVG, "svg");
       svg.setAttribute("class", name);
       svg.setAttribute("preserveAspectRatio", "none");
-      page.appendChild(svg);
+      frame.appendChild(svg);
     }
     svg.setAttribute(
       "viewBox",
-      "0 0 " + page.offsetWidth * 0.75 + " " + page.offsetHeight * 0.75,
+      "0 0 " + frame.offsetWidth * 0.75 + " " + frame.offsetHeight * 0.75,
     );
     return svg;
   }
@@ -220,15 +253,19 @@
   }
 
   function redraw() {
+    layOut();
     pages().forEach(function (page) {
-      page.querySelectorAll(":scope > svg.an").forEach(function (svg) {
-        svg.textContent = "";
-      });
+      frameOf(page)
+        .querySelectorAll(":scope > svg.an")
+        .forEach(function (svg) {
+          svg.textContent = "";
+        });
     });
-    pending.forEach(draw);
+    pending.filter(isMark).forEach(draw);
     // a rebuild throws away the node a live stroke draws into
-    strokeNode = stroke
-      ? document.querySelector('[data-odr-annotation="' + stroke.id + '"]')
+    var live = stroke || (placing && placing.annotation);
+    strokeNode = live
+      ? document.querySelector('[data-odr-annotation="' + live.id + '"]')
       : null;
   }
 
@@ -243,7 +280,13 @@
     var index = +page.getAttribute("data-odr-page");
     var a = toBox(page, left, top);
     var b = toBox(page, right, bottom);
-    (byPage[index] = byPage[index] || []).push([a[0], a[1], b[0], b[1]]);
+    // a turned page swaps the corners
+    (byPage[index] = byPage[index] || []).push([
+      Math.min(a[0], b[0]),
+      Math.min(a[1], b[1]),
+      Math.max(a[0], b[0]),
+      Math.max(a[1], b[1]),
+    ]);
   }
 
   /// The selection-layer nodes a range touches. The gap spacers count: a word
@@ -426,7 +469,7 @@
   /// One annotation per page the selection covers. `keep` holds the selection,
   /// which the automatic path cannot: the next `selectionchange` re-marks it.
   function markSelection(type, rgb, keep) {
-    if (!type || type === "ink") {
+    if (!type || type === "ink" || type === "stamp") {
       return false;
     }
     var byPage = selectionBoxes();
@@ -452,12 +495,16 @@
   }
 
   function arm(value) {
+    if (value === "stamp" && !stamp) {
+      throw new Error("odr.annotation: no stamp is set");
+    }
     var before = tool;
     tool = value || null;
+    var drawing = tool === "ink" || tool === "stamp";
     pages().forEach(function (page) {
-      page.classList.toggle("an-draw", tool === "ink");
+      page.classList.toggle("an-draw", drawing);
     });
-    document.documentElement.classList.toggle("an-drawing", tool === "ink");
+    document.documentElement.classList.toggle("an-drawing", drawing);
     if (tool !== before && typeof odr.onAnnotationToolChange === "function") {
       odr.onAnnotationToolChange({ tool: tool });
     }
@@ -493,6 +540,12 @@
   var strokeFrame = 0;
   var pointerDown = false;
   var settle = null;
+  // a stamp being placed: `{annotation, page, from, pointer, redo}`
+  var placing = null;
+
+  function livePointer() {
+    return stroke ? strokePointer : placing ? placing.pointer : null;
+  }
 
   /// One dom write per frame; a pen reports faster than the page paints.
   function flushStroke() {
@@ -512,7 +565,13 @@
   /// waits for the gesture that makes it to end rather than taking the first
   /// character and tearing the selection out from under the pointer.
   function scheduleMark() {
-    if (!options.markOnSelection || !tool || tool === "ink" || pointerDown) {
+    if (
+      !options.markOnSelection ||
+      !tool ||
+      tool === "ink" ||
+      tool === "stamp" ||
+      pointerDown
+    ) {
       return;
     }
     window.clearTimeout(settle);
@@ -543,7 +602,7 @@
   function onPointerDown(event) {
     // another pointer cannot take over a stroke; the same one going down again
     // lost its pointerup and starts afresh
-    if (stroke && event.pointerId !== strokePointer) {
+    if (livePointer() !== null && event.pointerId !== livePointer()) {
       return;
     }
     pointerDown = true;
@@ -553,6 +612,10 @@
     // handles move without pointer events
     handles = event.pointerType !== "mouse";
     updateSelecting();
+    if (tool === "stamp" && event.button === 0) {
+      startStamp(event);
+      return;
+    }
     if (tool !== "ink" || event.button !== 0 || !inkTakes(event)) {
       return;
     }
@@ -581,6 +644,10 @@
   }
 
   function onPointerMove(event) {
+    if (placing && event.pointerId === placing.pointer) {
+      moveStamp(event);
+      return;
+    }
     if (!stroke || event.pointerId !== strokePointer) {
       return;
     }
@@ -620,13 +687,17 @@
   }
 
   function onPointerUp(event) {
-    if (stroke && event.pointerId !== strokePointer) {
+    if (livePointer() !== null && event.pointerId !== livePointer()) {
       return;
     }
     pointerDown = false;
     dragging = false;
     updateSelecting();
     scheduleMark();
+    if (placing) {
+      endStamp(event);
+      return;
+    }
     if (!stroke) {
       return;
     }
@@ -644,6 +715,320 @@
     strokeNode = null;
     strokePointer = null;
     changed();
+  }
+
+  /// The stamp's strokes in page-box points, upright on the page as shown: a
+  /// tap's box centres it on the point at `stampWidth`, a dragged box fits it
+  /// from the corner the drag started at, and the page holds it whole.
+  function stampStrokes(page, from, to) {
+    var pageWidth = page.offsetWidth * 0.75;
+    var pageHeight = page.offsetHeight * 0.75;
+    var dx = to[0] - from[0];
+    var dy = to[1] - from[1];
+    var tap = Math.abs(dx) < 4 && Math.abs(dy) < 4;
+    // a box with no height to speak of states only a width, and so on
+    var scale = tap
+      ? Infinity
+      : Math.min(
+          Math.abs(dx) < 4 ? Infinity : Math.abs(dx) / stamp.width,
+          Math.abs(dy) < 4 ? Infinity : Math.abs(dy) / stamp.height,
+        );
+    if (scale === Infinity) {
+      scale = options.stampWidth / Math.max(stamp.width, stamp.height, 1e-6);
+    }
+    scale = Math.min(
+      scale,
+      pageWidth / Math.max(stamp.width, 1e-6),
+      pageHeight / Math.max(stamp.height, 1e-6),
+    );
+    var w = stamp.width * scale;
+    var h = stamp.height * scale;
+    var x = tap ? from[0] - w / 2 : dx < 0 ? from[0] - w : from[0];
+    var y = tap ? from[1] - h / 2 : dy < 0 ? from[1] - h : from[1];
+    x = Math.max(0, Math.min(x, pageWidth - w));
+    y = Math.max(0, Math.min(y, pageHeight - h));
+    return stamp.strokes.map(function (s) {
+      var out = [];
+      for (var i = 0; i < s.length; i += 2) {
+        var p = unturn(page, [x + s[i] * scale, y + s[i + 1] * scale]);
+        out.push(p[0], p[1]);
+      }
+      return out;
+    });
+  }
+
+  function startStamp(event) {
+    var scale = layoutScale(document.querySelector("[data-odr-page]"));
+    var page = pageAt(event.clientX * scale, event.clientY * scale);
+    if (!page) {
+      return;
+    }
+    event.preventDefault();
+    var from = toShown(page, event.clientX * scale, event.clientY * scale);
+    var annotation = {
+      id: nextId++,
+      page: +page.getAttribute("data-odr-page"),
+      type: "ink",
+      strokes: stampStrokes(page, from, from),
+      color: color.slice(),
+      width: width,
+    };
+    var redo = undone;
+    add(annotation);
+    placing = {
+      annotation: annotation,
+      page: page,
+      from: from,
+      pointer: event.pointerId,
+      redo: redo,
+    };
+    strokeNode = draw(annotation);
+    page.setPointerCapture(event.pointerId);
+  }
+
+  function moveStamp(event) {
+    var scale = layoutScale(placing.page);
+    var to = toShown(
+      placing.page,
+      event.clientX * scale,
+      event.clientY * scale,
+    );
+    placing.annotation.strokes = stampStrokes(placing.page, placing.from, to);
+    strokeData = inkPath(placing.annotation.strokes);
+    scheduleFlush();
+  }
+
+  /// A cancelled gesture places nothing and keeps what redo would bring back;
+  /// a placed stamp disarms the tool.
+  function endStamp(event) {
+    var annotation = placing.annotation;
+    var redo = placing.redo;
+    if (event.type === "pointerup") {
+      moveStamp(event);
+      flushStroke();
+    }
+    placing = null;
+    strokeNode = null;
+    if (event.type !== "pointerup") {
+      pending = pending.filter(function (a) {
+        return a !== annotation;
+      });
+      undone = redo;
+      redraw();
+      return;
+    }
+    arm(null);
+    changed();
+  }
+
+  // --- the pages: removed, moved, turned and added ---------------------------
+
+  /// What `pending` holds besides marks: `{id, type: "page", op, index, to,
+  /// degrees}`, an op on the arrangement as the ones before it left it.
+  function isMark(entry) {
+    return entry.type !== "page";
+  }
+
+  function isPageOp(entry) {
+    return !isMark(entry);
+  }
+
+  // the pages as rendered, `[{page, element}]`, read before any is moved
+  var source = null;
+
+  function sourcePages() {
+    if (source === null) {
+      source = pages().map(function (element) {
+        return {
+          page: +element.getAttribute("data-odr-page"),
+          element: element,
+        };
+      });
+    }
+    return source;
+  }
+
+  /// `[{page, rotate}]` for a page of the source, `[{blank, rotate}]` for one
+  /// added here, `blank` the id of the op that added it.
+  function arrangement() {
+    var slots = sourcePages().map(function (s) {
+      return { page: s.page, rotate: 0 };
+    });
+    pending.forEach(function (e) {
+      if (e.type !== "page") {
+        return;
+      }
+      if (e.op === "remove") {
+        slots.splice(e.index, 1);
+      } else if (e.op === "move") {
+        slots.splice(e.to, 0, slots.splice(e.index, 1)[0]);
+      } else if (e.op === "rotate") {
+        slots[e.index].rotate += e.degrees;
+      } else {
+        slots.splice(e.index, 0, { blank: e.id, rotate: 0 });
+      }
+    });
+    return slots;
+  }
+
+  function quarterTurns(degrees) {
+    return (((degrees / 90) % 4) + 4) % 4;
+  }
+
+  /// Turns a rendered page's content in its frame, the page box swapping its
+  /// sides for an odd turn.
+  function turn(page, degrees) {
+    var q = quarterTurns(degrees);
+    if (q === turnOf(page)) {
+      return;
+    }
+    var frame = frameOf(page);
+    if (frame === page) {
+      return;
+    }
+    page.style.width = page.style.height = "";
+    frame.style.width = frame.style.height = frame.style.transform = "";
+    page.removeAttribute("data-odr-turn");
+    if (q === 0) {
+      return;
+    }
+    var w = getComputedStyle(page).width;
+    var h = getComputedStyle(page).height;
+    if (q % 2 === 1) {
+      page.style.width = h;
+      page.style.height = w;
+    }
+    frame.style.width = w;
+    frame.style.height = h;
+    frame.style.transformOrigin = "0 0";
+    frame.style.transform = [
+      "",
+      "translateX(" + h + ") rotate(90deg)",
+      "translate(" + w + ", " + h + ") rotate(180deg)",
+      "translateY(" + w + ") rotate(270deg)",
+    ][q];
+    page.setAttribute("data-odr-turn", q);
+  }
+
+  var blanks = {};
+  var anchor = null;
+  var laidOut = null;
+
+  /// The document's pages as `arrangement` has them, once any op has run. A
+  /// removed page is taken out of the document, so the viewport counts it out.
+  function layOut() {
+    if (anchor === null && !pending.some(isPageOp)) {
+      return;
+    }
+    var all = sourcePages();
+    if (all.length === 0) {
+      return;
+    }
+    if (anchor === null) {
+      var last = all[all.length - 1].element;
+      anchor = document.createComment(" odr-pages ");
+      last.parentNode.insertBefore(anchor, last.nextSibling);
+    }
+    var parent = anchor.parentNode;
+    var slots = arrangement();
+    var key = JSON.stringify(slots);
+    if (key === laidOut) {
+      return;
+    }
+    laidOut = key;
+    var byPage = {};
+    all.forEach(function (s) {
+      byPage[s.page] = s.element;
+    });
+    var shown = slots.map(function (slot) {
+      if (slot.blank === undefined) {
+        turn(byPage[slot.page], slot.rotate);
+        return byPage[slot.page];
+      }
+      if (!blanks[slot.blank]) {
+        blanks[slot.blank] = document.createElement("div");
+        blanks[slot.blank].className = "p odr-page";
+        blanks[slot.blank].setAttribute("data-odr-blank", "");
+      }
+      return blanks[slot.blank];
+    });
+    var next = anchor;
+    for (var i = shown.length - 1; i >= 0; --i) {
+      if (shown[i].nextSibling !== next || shown[i].parentNode !== parent) {
+        parent.insertBefore(shown[i], next);
+      }
+      next = shown[i];
+    }
+    all
+      .map(function (s) {
+        return s.element;
+      })
+      .concat(
+        Object.keys(blanks).map(function (id) {
+          return blanks[id];
+        }),
+      )
+      .forEach(function (element) {
+        if (element.parentNode && shown.indexOf(element) === -1) {
+          element.remove();
+        }
+      });
+    // a blank page takes the shape of the page before it, as the saved one
+    // does, or of the first
+    var model = shown.filter(function (element) {
+      return !element.hasAttribute("data-odr-blank");
+    })[0];
+    shown.forEach(function (element, i) {
+      if (!element.hasAttribute("data-odr-blank")) {
+        model = element;
+        return;
+      }
+      var odd = quarterTurns(slots[i].rotate) % 2 === 1;
+      element.style.width =
+        (odd ? model.offsetHeight : model.offsetWidth) + "px";
+      element.style.height =
+        (odd ? model.offsetWidth : model.offsetHeight) + "px";
+    });
+    document.dispatchEvent(new CustomEvent("odr-pages-change"));
+  }
+
+  /// Records a page op, if the arrangement can take it. A page of the source
+  /// always stays.
+  function arrange(op) {
+    var slots = arrangement();
+    var count = slots.length;
+    var valid = function (i, end) {
+      return typeof i === "number" && i % 1 === 0 && i >= 0 && i < end;
+    };
+    if (!valid(op.index, op.op === "insert" ? count + 1 : count)) {
+      throw new RangeError("odr.annotation: no page " + op.index);
+    }
+    if (op.op === "move" && !valid(op.to, count)) {
+      throw new RangeError("odr.annotation: no page " + op.to);
+    }
+    if (
+      op.op === "rotate" &&
+      (typeof op.degrees !== "number" || op.degrees % 90 !== 0)
+    ) {
+      throw new RangeError("odr.annotation: a page turns by 90 degrees");
+    }
+    var noop =
+      (op.op === "move" && op.to === op.index) ||
+      (op.op === "rotate" && op.degrees % 360 === 0) ||
+      (op.op === "remove" &&
+        slots[op.index].blank === undefined &&
+        slots.filter(function (slot) {
+          return slot.blank === undefined;
+        }).length === 1);
+    if (noop) {
+      return false;
+    }
+    op.id = nextId++;
+    op.type = "page";
+    add(op);
+    redraw();
+    changed();
+    return true;
   }
 
   function applyOptions() {
@@ -716,7 +1101,8 @@
   applyOptions();
 
   odr.annotation = {
-    /// null, "highlight", "underline", "strikeOut", "squiggly" or "ink".
+    /// null, "highlight", "underline", "strikeOut", "squiggly", "ink" or
+    /// "stamp", which needs a stamp set.
     setTool: arm,
     getTool: function () {
       return tool;
@@ -750,6 +1136,55 @@
     setWidth: function (value) {
       width = Number(value);
     },
+    /// What the "stamp" tool places, such as a signature the host keeps:
+    /// `{strokes: [[x0, y0, x1, y1, ...], ...]}`, y-down, in any unit, since
+    /// only its proportions count. A tap places it, or a drag sizes it; it is
+    /// written as ink in the pen's colour and width. Null disarms it.
+    setStamp: function (value) {
+      if (value === null || value === undefined) {
+        stamp = null;
+        if (tool === "stamp") {
+          arm(null);
+        }
+        return;
+      }
+      var strokes = value.strokes;
+      var valid =
+        Array.isArray(strokes) &&
+        strokes.length > 0 &&
+        strokes.every(function (s) {
+          return (
+            Array.isArray(s) &&
+            s.length >= 2 &&
+            s.length % 2 === 0 &&
+            s.every(function (v) {
+              return typeof v === "number" && isFinite(v);
+            })
+          );
+        });
+      if (!valid) {
+        throw new Error("odr.annotation: a stamp is strokes of x, y pairs");
+      }
+      // a signature runs to many thousand points, too many to spread
+      var box = [Infinity, Infinity, -Infinity, -Infinity];
+      strokes.forEach(function (s) {
+        for (var i = 0; i < s.length; i += 2) {
+          box[0] = Math.min(box[0], s[i]);
+          box[1] = Math.min(box[1], s[i + 1]);
+          box[2] = Math.max(box[2], s[i]);
+          box[3] = Math.max(box[3], s[i + 1]);
+        }
+      });
+      stamp = {
+        strokes: strokes.map(function (s) {
+          return s.map(function (v, i) {
+            return v - box[i % 2];
+          });
+        }),
+        width: box[2] - box[0],
+        height: box[3] - box[1],
+      };
+    },
     /// Merged into what is set; an unknown key throws.
     setOptions: function (value) {
       var keys = Object.keys(value || {});
@@ -773,7 +1208,7 @@
     },
     /// Snapshot of pending annotations, newest last, in page-box points.
     list: function () {
-      return pending.map(snapshot);
+      return pending.filter(isMark).map(snapshot);
     },
     remove: function (id) {
       reduceTo(
@@ -800,43 +1235,89 @@
     clear: function () {
       reduceTo([]);
     },
+    /// The pages in order: `{page, rotate}` for a page of the document, its
+    /// `data-odr-page`, or `{blank: true, rotate}`; `rotate` is the degrees
+    /// clockwise turned here. The page ops take an index into this list,
+    /// count in `onAnnotationChange` and undo like a mark; each answers
+    /// whether it changed anything.
+    getPages: function () {
+      return arrangement().map(function (slot) {
+        return slot.blank === undefined
+          ? { page: slot.page, rotate: slot.rotate }
+          : { blank: true, rotate: slot.rotate };
+      });
+    },
+    /// Not the last page of the document's own.
+    removePage: function (index) {
+      return arrange({ op: "remove", index: index });
+    },
+    /// @p to is the index the page ends at.
+    movePage: function (index, to) {
+      return arrange({ op: "move", index: index, to: to });
+    },
+    /// @p degrees clockwise, a multiple of 90; 90 when unstated.
+    rotatePage: function (index, degrees) {
+      return arrange({
+        op: "rotate",
+        index: index,
+        degrees: degrees === undefined ? 90 : degrees,
+      });
+    },
+    /// A blank page at @p index, the shape of the page before it.
+    insertPage: function (index) {
+      return arrange({ op: "insert", index: index });
+    },
     /// The payload `PdfFile::annotate` takes, in pdf user space.
+    /// Version 2, with the pages to keep in order, once a page op has run.
     getAnnotations: function () {
-      return JSON.stringify({
-        version: 1,
-        annotations: pending.map(function (a) {
-          var page = pageOf(a.page);
-          if (a.type === "ink") {
+      var arranged = pending.some(isPageOp);
+      var kept = odr.annotation.getPages();
+      var shown = kept.map(function (slot) {
+        return slot.page;
+      });
+      var payload = {
+        version: arranged ? 2 : 1,
+        annotations: pending
+          .filter(function (a) {
+            return isMark(a) && shown.indexOf(a.page) !== -1;
+          })
+          .map(function (a) {
+            var page = pageOf(a.page);
+            if (a.type === "ink") {
+              return {
+                page: a.page,
+                type: "ink",
+                strokes: a.strokes.map(function (s) {
+                  var out = [];
+                  for (var i = 0; i < s.length; i += 2) {
+                    var p = toUserSpace(page, s[i], s[i + 1]);
+                    out.push(p[0], p[1]);
+                  }
+                  return out;
+                }),
+                width: a.width,
+                color: a.color,
+              };
+            }
             return {
               page: a.page,
-              type: "ink",
-              strokes: a.strokes.map(function (s) {
-                var out = [];
-                for (var i = 0; i < s.length; i += 2) {
-                  var p = toUserSpace(page, s[i], s[i + 1]);
-                  out.push(p[0], p[1]);
-                }
-                return out;
+              type: a.type,
+              quads: a.boxes.map(function (b) {
+                // upper-left, upper-right, lower-left, lower-right
+                var ul = toUserSpace(page, b[0], b[1]);
+                var ur = toUserSpace(page, b[2], b[1]);
+                var ll = toUserSpace(page, b[0], b[3]);
+                var lr = toUserSpace(page, b[2], b[3]);
+                return [ul[0], ul[1], ur[0], ur[1], ll[0], ll[1], lr[0], lr[1]];
               }),
-              width: a.width,
               color: a.color,
             };
-          }
-          return {
-            page: a.page,
-            type: a.type,
-            quads: a.boxes.map(function (b) {
-              // upper-left, upper-right, lower-left, lower-right
-              var ul = toUserSpace(page, b[0], b[1]);
-              var ur = toUserSpace(page, b[2], b[1]);
-              var ll = toUserSpace(page, b[0], b[3]);
-              var lr = toUserSpace(page, b[2], b[3]);
-              return [ul[0], ul[1], ur[0], ur[1], ll[0], ll[1], lr[0], lr[1]];
-            }),
-            color: a.color,
-          };
-        }),
-      });
+          }),
+      };
+      if (arranged) {
+        payload.pages = kept;
+      }
+      return JSON.stringify(payload);
     },
   };
 })();
