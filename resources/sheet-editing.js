@@ -526,6 +526,11 @@
     insertSheet: sheetGesture("insertSheet"),
     removeSheet: sheetGesture("removeSheet"),
     moveSheet: sheetGesture("moveSheet"),
+    formats: function () {
+      return document.body.getAttribute("data-odr-sheet-styles") === "false"
+        ? []
+        : ["bold", "italic", "underline", "strikethrough", "color", "fill", "size", "align"];
+    },
     supports: function (gesture) {
       if (/Sheet$/.test(gesture)) {
         return template !== null;
@@ -2753,6 +2758,43 @@
     };
   }
 
+  /// The colour each interned cell style states, by its class, which
+  /// `StyleRegistry` writes as `.c0.c0.c0`.
+  function internedColors() {
+    var colors = new Map();
+    document.querySelectorAll("style").forEach(function (element) {
+      // old WebViews give some elements no sheet
+      if (element.sheet === null) {
+        return;
+      }
+      Array.prototype.forEach.call(element.sheet.cssRules, function (rule) {
+        var name = /^\.(\w+)\.\1\.\1$/.exec(rule.selectorText || "");
+        if (name !== null && rule.style.color !== "") {
+          colors.set(name[1], rule.style.color);
+        }
+      });
+    });
+    return colors;
+  }
+
+  /// The colour the text of @p cell states, null for automatic or none; the
+  /// computed one is also what a fill or the dark sheet makes of it.
+  function statedColor(cell, interned) {
+    var node = cell.querySelector("x-s") || cell.querySelector("x-p") || cell;
+    for (; ; node = node.parentElement) {
+      var color = node.style.color;
+      for (var i = 0; i < node.classList.length && color === ""; ++i) {
+        color = interned.get(node.classList[i]) || "";
+      }
+      if (color !== "") {
+        return hexOf(color);
+      }
+      if (node === cell) {
+        return null;
+      }
+    }
+  }
+
   /// What the selected cells agree on: a key per property with one value
   /// across them, and none where they differ.
   function summary() {
@@ -2900,7 +2942,10 @@
         node.style.fontStyle = style.italic ? "italic" : "normal";
       }
       if (style.color !== undefined) {
-        node.style.color = style.color;
+        node.style.color =
+          style.color === null
+            ? odr.editing.automaticColor(node)
+            : style.color;
       }
       if (style.size !== undefined) {
         node.style.fontSize = style.size;
@@ -2966,10 +3011,7 @@
       if (TOGGLES.indexOf(key) !== -1) {
         return typeof value === "boolean";
       }
-      if (key === "color") {
-        return COLOR.test(value);
-      }
-      if (key === "fill") {
+      if (key === "color" || key === "fill") {
         return value === null || COLOR.test(value);
       }
       if (key === "size") {
@@ -2989,7 +3031,7 @@
 
   /// A style op on a cell, or on a row or a column where @p column or @p row
   /// is null. @p shown is the style the cell, or the first cell of the row or
-  /// column, showed before; the op's `from` takes @p style's keys from it.
+  /// column, had before; the op's `from` takes @p style's keys from it.
   function styleOp(kind, column, row, style, shown) {
     var op = { op: kind, sheet: sheet };
     if (column !== null) {
@@ -3002,10 +3044,7 @@
     Object.keys(style).forEach(function (key) {
       op.from[key] = shown[key];
     });
-    // the wire has no null colour and no unsized cell
-    if (op.from.color === null) {
-      op.from.color = "#000000";
-    }
+    // the wire has no unsized cell
     if (op.from.size === null) {
       op.from.size = "11pt";
     }
@@ -3082,6 +3121,14 @@
       return false;
     }
     var ops = [];
+    var interned = style.color === undefined ? null : internedColors();
+    var before = function (cell) {
+      var shown = styleOf(cell);
+      if (interned !== null) {
+        shown.color = statedColor(cell, interned);
+      }
+      return shown;
+    };
     // a header stands for its whole row or column, past the rendered extent
     var pin = sheetApi.pinned();
     var header = pin.row === null || pin.column === null;
@@ -3092,12 +3139,12 @@
           pin.column,
           pin.row,
           style,
-          styleOf(cells[0].cell)
+          before(cells[0].cell)
         )
       );
     } else {
       cells.forEach(function (at) {
-        ops.push(styleOp("setCellStyle", at.column, at.row, style, styleOf(at.cell)));
+        ops.push(styleOp("setCellStyle", at.column, at.row, style, before(at.cell)));
       });
     }
     paintCells(cells, style, ops);

@@ -539,13 +539,22 @@
 
   /// Whether @p definition marks @p type at @p level.
   function marks(definition, type, level) {
-    var at = definition === null ? undefined : definition.levels[level];
+    var at = definition.levels[level];
     return at !== undefined && isOrdered(at.format) === (type === "ordered");
   }
 
+  /// Whether a new item may join a list of @p definition at @p level: one that
+  /// shows a marker there and does not number headings.
+  function joinable(definition, level) {
+    var at = definition.levels[level];
+    return (
+      at.format !== "none" && at.label !== "" && definition.headings !== true
+    );
+  }
+
   /// The definition @p paragraph takes for @p list, as the core picks a
-  /// style: the one stated, else its own list's or a neighbour's of the kind,
-  /// else the default.
+  /// style: the one stated, else its own list's of the kind, else a joinable
+  /// neighbour's, else the default.
   function definitionFor(paragraph, list) {
     var candidates = [paragraph, paragraphBefore(paragraph)];
     candidates.push(paragraphAfter(paragraph));
@@ -561,7 +570,8 @@
       if (
         list.style !== undefined
           ? definition.style === list.style
-          : marks(definition, list.type, list.level)
+          : marks(definition, list.type, list.level) &&
+            (i === 0 || joinable(definition, list.level))
       ) {
         return definition;
       }
@@ -2017,6 +2027,10 @@
     table.setAttribute("cellspacing", "0");
     table.setAttribute("data-odr-id", String(id));
     table.style.width = "100%";
+    if (document.body.getAttribute("data-odr-table-layout") === "fixed") {
+      table.style.tableLayout = "fixed";
+      table.style.overflowWrap = "break-word";
+    }
     for (var column = 0; column < columns; ++column) {
       table.appendChild(document.createElement("col")).style.width =
         100 / columns + "%";
@@ -2613,11 +2627,33 @@
     }
   }
 
+  /// The colour @p run states or takes from what it is in, null for automatic
+  /// or none; the computed one is also what a highlight, a link or the dark
+  /// sheet makes of it. Where null gives a link's colour back, an automatic
+  /// one is the black or white it shows.
+  function statedColor(run) {
+    for (var at = run; at !== null && at !== root; at = at.parentElement) {
+      var color = at.style.color;
+      if (/^var\(/.test(color) && run.closest("a") !== null &&
+          odr.editing.automaticColor(run) === "inherit") {
+        var shown = getComputedStyle(run).getPropertyValue("--odr-auto-color");
+        return shown.trim() === "#ffffff" ? "#ffffff" : "#000000";
+      }
+      if (color !== "") {
+        return hexOf(color);
+      }
+    }
+    return null;
+  }
+
   /// States @p style on @p run as the renderer writes it; undo puts the
   /// attribute back as it was.
   function setRunStyle(run, style) {
     var before = run.getAttribute("style");
     var shown = styleOf(run);
+    shown.color = statedColor(run);
+    // the dark sheet shows none
+    shown.highlight = hexOf(run.style.backgroundColor);
     var from = {};
     for (var key in style) {
       if (Object.prototype.hasOwnProperty.call(style, key)) {
@@ -2845,7 +2881,7 @@
       }
     }
     if (style.color === null) {
-      css.color = "var(--odr-auto-color,initial)";
+      css.color = odr.editing.automaticColor(run);
     } else if (style.color !== undefined) {
       css.color = style.color;
     }
@@ -3223,11 +3259,14 @@
 
   /// Puts the selection back on @p at after its paragraphs moved.
   function reselect(at) {
-    if (at.start.run !== null && at.end.run !== null) {
-      selectRange(at);
-    } else {
+    if (at.start.run === null || at.end.run === null) {
       restore(at.start);
+      return;
     }
+    var range = document.createRange();
+    range.setStart.apply(range, pointIn(at.start));
+    range.setEnd.apply(range, pointIn(at.end));
+    selectSource(range);
   }
 
   /// Moves the listed paragraphs @p paragraphs a level deeper, or higher
@@ -3361,6 +3400,7 @@
     };
 
     var text = textKeysOf(style);
+    var caretInWord = null;
     if (text === null) {
       align();
       if (listed || restarting || relabelling) {
@@ -3378,6 +3418,7 @@
         reportSelection(true);
         return true;
       }
+      caretInWord = at.start.offset - word.start.offset;
       at = word;
     }
     var marked = markRange(at, text);
@@ -3386,7 +3427,12 @@
       return false;
     }
     align();
-    selectRange(marked);
+    if (caretInWord === null) {
+      selectRange(marked);
+    } else {
+      placeCaret(marked.start.run, caretInWord);
+      reportSelection(true);
+    }
     return true;
   }
 
@@ -3552,13 +3598,31 @@
     return frame.style.position === "absolute";
   }
 
+  /// What shows @p element of the model, itself outside a view's pages.
+  function shownOf(element) {
+    var view = viewAdapter();
+    return view ? view.shown(element) : element;
+  }
+
+  /// The element of the model @p element shows; null for none, as in the
+  /// header of a page.
+  function modelOf(element) {
+    var view = viewAdapter();
+    if (!view) {
+      return element;
+    }
+    var shown = element.closest("[data-odr-source-id]");
+    var record = shown === null ? undefined : view.mapping(shown);
+    return record === undefined ? null : record.source;
+  }
+
   /// Draws handles on the frame the selection holds whole, and takes them
   /// off any other.
   function markSelectedFrame() {
     var whole = odr.editing.isEnabled() ? selectedWhole() : null;
     var frame =
       whole !== null && whole.tagName !== "BR" && whole.tagName !== "TABLE"
-        ? whole
+        ? shownOf(whole)
         : null;
     if (handles !== null && handles.parentNode === frame) {
       return;
@@ -3701,7 +3765,7 @@
           return;
         }
         withView(function () {
-          perform(setFrameBox(addressed(idOf(frame)), box));
+          perform(setFrameBox(modelOf(frame), box));
         });
         return;
       }
@@ -3743,7 +3807,8 @@
     if (!odr.editing.isEnabled() || event.button !== 0) {
       return;
     }
-    var picture = pictureOf(event.target, root);
+    var pressed = modelOf(event.target);
+    var picture = pressed === null ? null : pictureOf(pressed, root);
     if (picture !== null) {
       event.preventDefault();
       selectWhole(picture);
@@ -3874,10 +3939,15 @@
     return node;
   }
 
+  /// The DOM point of @p place, which is in a run.
+  function pointIn(place) {
+    var node = textNodeOf(place.run);
+    return [node, Math.max(0, Math.min(place.offset, node.data.length))];
+  }
+
   function placeCaret(run, offset) {
-    var node = textNodeOf(run);
     var range = document.createRange();
-    range.setStart(node, Math.max(0, Math.min(offset, node.data.length)));
+    range.setStart.apply(range, pointIn({ run: run, offset: offset }));
     range.collapse(true);
     selectSource(range);
   }
@@ -4012,7 +4082,12 @@
   function boundaryOf(range) {
     var from = paragraphOf(range.startContainer);
     var to = paragraphOf(range.endContainer);
-    if (from === null || to === null || paragraphAfter(from) !== to) {
+    if (
+      from === null ||
+      to === null ||
+      from.hidden ||
+      paragraphAfter(from) !== to
+    ) {
       return null;
     }
     var tail = pointAt(range.startContainer, range.startOffset, from);
@@ -4168,7 +4243,42 @@
     if (start === null || end === null) {
       return null;
     }
-    return { start: start, end: end };
+    var shown = shownStart(start, end);
+    return { start: shown, end: samePlace(start, end) ? shown : end };
+  }
+
+  /// @p start, or where it lies in text the document hides, the next run that
+  /// shows, up to @p end: what is typed there would not show.
+  function shownStart(start, end) {
+    if (start.run === null || !start.run.hidden) {
+      return start;
+    }
+    var runs = runsOf(start.paragraph);
+    var at = runs.indexOf(start.run);
+    if (samePlace(start, end)) {
+      var shows = function (run) {
+        return !run.hidden;
+      };
+      var next = runs.slice(at).find(shows);
+      if (next !== undefined) {
+        return { run: next, offset: 0, paragraph: start.paragraph };
+      }
+      var last = runs.slice(0, at).filter(shows).pop();
+      return last === undefined
+        ? start
+        : {
+            run: last,
+            offset: last.textContent.length,
+            paragraph: start.paragraph,
+          };
+    }
+    var step = start;
+    while (step !== null && step.run.hidden && step.run !== end.run) {
+      step = runAfter(step.run);
+    }
+    return step === null || step.run.hidden
+      ? start
+      : { run: step.run, offset: 0, paragraph: step.paragraph };
   }
 
   /// The line break @p stated covers with nothing else a reader sees, as
@@ -4676,7 +4786,7 @@
       // at the start of a paragraph the boundary itself is what goes, so the
       // range takes no character with it
       if (before.paragraph !== place.paragraph) {
-        return boundary(before, place);
+        return before.paragraph.hidden ? null : boundary(before, place);
       }
       return {
         start: {
@@ -5201,6 +5311,7 @@
     var typed = caret.run.textContent.slice(0, caret.offset);
     var type = listMarkers[typed.slice(0, -1)];
     var at = { start: caret, end: caret };
+    var first = done.length;
     if (
       typed.slice(-1) !== " " ||
       type === undefined ||
@@ -5210,6 +5321,7 @@
       return null;
     }
     // in the gesture `format` opened, so one undo takes both back
+    done[first].caretBefore = caret;
     var marker = { run: caret.run, offset: 0, paragraph: paragraph };
     return replaceRange({ start: marker, end: caret }, "");
   }
@@ -5268,11 +5380,23 @@
     return element === null ? null : element.closest("[data-odr-page]");
   }
 
+  /// Whether any of @p page is in the viewport.
+  function inView(page) {
+    if (page.getClientRects().length === 0) {
+      return false;
+    }
+    var box = odr.getViewportRect
+      ? odr.getViewportRect(page)
+      : page.getBoundingClientRect();
+    return box.bottom > 0 && box.top < window.innerHeight;
+  }
+
   /// The page a gesture without one takes: the selected one, else the current
-  /// one. A selection can stay behind on a slide `single` no longer shows.
+  /// one. A selection can stay behind on a slide the reader scrolled away
+  /// from, or that `single` no longer shows.
   function gesturePage() {
     var selected = selectedPage();
-    if (selected !== null && selected.getClientRects().length > 0) {
+    if (selected !== null && inView(selected)) {
       return selected;
     }
     var index = typeof odr.getPage === "function" ? odr.getPage() : null;
@@ -5451,6 +5575,10 @@
       odr.editing.refuse("unsupportedEdit", detail);
       return false;
     }
+    if (pages().length === 1) {
+      odr.editing.refuse("lastPage", detail);
+      return false;
+    }
 
     gesture += 1;
     var parent = slide.parentNode;
@@ -5471,21 +5599,32 @@
     return true;
   }
 
+  /// The index of the slide a gesture without one takes; null for none.
+  function currentSlide() {
+    var slide = slideOf({});
+    return slide === null ? null : pages().indexOf(slide);
+  }
+
   /// Puts the @p page -th slide, else `gesturePage`, at @p index among the
-  /// slides, counted after the move.
+  /// slides, counted after the move, or @p by places from where it is.
   function moveSlide(request) {
     var detail = {
       page: request.page === undefined ? null : request.page,
       index: request.index === undefined ? null : request.index,
     };
+    if (request.by !== undefined) {
+      detail.by = request.by;
+    }
     if (!structureAllowed(detail)) {
       return false;
     }
     var slide = slideOf(request);
     var all = pages();
-    var index = request.index;
+    var from = all.indexOf(slide);
+    var index = request.by === undefined ? request.index : from + request.by;
     if (
       slide === null ||
+      (request.by !== undefined && request.index !== undefined) ||
       typeof index !== "number" ||
       index < 0 ||
       index >= all.length ||
@@ -5494,7 +5633,6 @@
       odr.editing.refuse("unsupportedEdit", detail);
       return false;
     }
-    var from = all.indexOf(slide);
     if (from === index) {
       return true;
     }
@@ -5527,6 +5665,9 @@
       odr.chunks.show(slide);
     }
     slide.scrollIntoView({ block: "nearest" });
+    // the next gesture is the same slide's, also where it has no text
+    window.getSelection().collapse(slide, 0);
+    caretInto(slide);
     return true;
   }
 
@@ -5659,7 +5800,8 @@
       element.nodeType !== 1 ||
       element.getAttribute("data-odr-id") === null ||
       element.tagName === "X-S" ||
-      element.tagName === "X-P"
+      element.tagName === "X-P" ||
+      (element.tagName === "A" && element.querySelector("x-s") !== null)
     ) {
       return null;
     }
@@ -5688,6 +5830,11 @@
 
   /// Selects @p element whole, so Delete takes it away.
   function selectWhole(element) {
+    var view = viewAdapter();
+    if (view) {
+      view.selectWhole(element);
+      return;
+    }
     var range = document.createRange();
     range.selectNode(element);
     window.getSelection().removeAllRanges();
@@ -5707,13 +5854,57 @@
     }
     var parent = element.parentNode;
     var index = Array.prototype.indexOf.call(parent.childNodes, element);
+    var beside = placeBeside(element);
     perform(removeElement(element));
-    var caret = document.createRange();
-    caret.setStart(parent, index);
-    window.getSelection().removeAllRanges();
-    window.getSelection().addRange(caret);
+    if (beside !== null) {
+      restore(beside);
+    } else if (viewAdapter() && paragraphOf(parent) === null) {
+      // the pages show no place outside every paragraph
+      window.getSelection().removeAllRanges();
+    } else {
+      var caret = document.createRange();
+      caret.setStart(parent, index);
+      caret.collapse(true);
+      selectSource(caret);
+    }
     reportSelection(true);
     return true;
+  }
+
+  /// Where the caret goes once @p element, a block of a text, is gone: the
+  /// start of the paragraph after it, else the end of the one before. Null
+  /// without either, and for an element in a paragraph or on a slide.
+  function placeBeside(element) {
+    var flow = element.closest(".odr-page-body, .odr-text-flow");
+    if (flow === null || paragraphOf(element.parentNode) !== null) {
+      return null;
+    }
+    var before = null;
+    var paragraphs = flow.querySelectorAll("x-p[data-odr-id]");
+    for (var i = 0; i < paragraphs.length; ++i) {
+      var paragraph = paragraphs[i];
+      // one in a text box or a comment is not beside the element
+      if (
+        element.contains(paragraph) ||
+        paragraphOf(paragraph.parentNode) !== null
+      ) {
+        continue;
+      }
+      if (
+        element.compareDocumentPosition(paragraph) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      ) {
+        return { run: null, offset: 0, paragraph: paragraph };
+      }
+      before = paragraph;
+    }
+    if (before === null) {
+      return null;
+    }
+    var last = runsOf(before).pop();
+    return last === undefined
+      ? { run: null, offset: 0, paragraph: before }
+      : { run: last, offset: last.textContent.length, paragraph: before };
   }
 
   /// The element the selection starts in that matches @p selector, null for
@@ -5721,6 +5912,13 @@
   function selectedIn(selector) {
     var selection = window.getSelection();
     var node = selection === null ? null : selection.anchorNode;
+    var view = viewAdapter();
+    if (view && node !== null) {
+      var point = view.sourceBoundary(
+        view.sourcePoint(node, selection.anchorOffset)
+      );
+      node = point && point[0];
+    }
     var element =
       node === null || node.nodeType === 1 ? node : node.parentElement;
     var found = element === null ? null : element.closest(selector);
@@ -5730,14 +5928,17 @@
   /// Removes the table the caret is in, with the frame it is all of.
   function removeTable() {
     finishComposition();
-    var table = selectedIn("table[data-odr-id]");
-    if (table === null) {
-      refuse(null, "range", null);
-      return false;
-    }
-    var range = document.createRange();
-    range.selectNode(table);
-    return removeWhole(wholeIn(range));
+    return withView(function () {
+      recordWritten();
+      var table = selectedIn("table[data-odr-id]");
+      if (table === null) {
+        refuse(null, "range", null);
+        return false;
+      }
+      var range = document.createRange();
+      range.selectNode(table);
+      return removeWhole(wholeIn(range));
+    });
   }
 
   var IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif"];
@@ -5818,8 +6019,30 @@
     return true;
   }
 
-  /// A comment of @p request `{text, author}` at the caret, dated now; text
-  /// pages only.
+  /// The caret after what @p at covers. An end at the start of a later
+  /// paragraph, as a triple click leaves it, covers none of that one.
+  function caretAfter(at) {
+    var end = at.end;
+    var first = runsOf(end.paragraph)[0];
+    var opens =
+      first === undefined ||
+      (end.run === first &&
+        end.offset === 0 &&
+        !holdsContent(gapOf(end.paragraph, null, first)));
+    var paragraphs = opens ? paragraphsAt(at) : null;
+    if (paragraphs !== null && paragraphs.length > 1) {
+      // no run is the paragraph's end, past a picture that closes it
+      end = {
+        run: null,
+        offset: 0,
+        paragraph: paragraphs[paragraphs.length - 2],
+      };
+    }
+    return { start: end, end: end };
+  }
+
+  /// A comment of @p request `{text, author}` at the caret, or after what is
+  /// selected, dated now; text pages only.
   function insertComment(request) {
     var detail = {};
     if (!structureAllowed(detail, "comment")) {
@@ -5848,7 +6071,7 @@
       text: text,
     };
     gesture += 1;
-    var caret = insertAt(at, function (anchor, where) {
+    var caret = insertAt(caretAfter(at), function (anchor, where) {
       return insertAnnotation(anchor, where, note);
     });
     if (caret === null) {
@@ -6223,6 +6446,11 @@
       markFrames();
       return taken;
     },
+    formats: function () {
+      return properties.concat(paragraphKeys).filter(function (key) {
+        return offers("data-odr-formats", key);
+      });
+    },
     supports: function (gesture) {
       var needs = {
         insertTextBox: "template.odr-text-box-template",
@@ -6230,16 +6458,38 @@
         removeSlide: "template.odr-slide-template",
         moveSlide: "template.odr-slide-template",
       }[gesture];
+      // what `data-odr-inserts` names it, null where every file takes it
+      var inserts = {
+        insertTable: "table",
+        insertTableRow: "table",
+        removeTableRow: "table",
+        insertTableColumn: "table",
+        removeTableColumn: "table",
+        insertComment: "comment",
+        insertImage: "picture",
+        removeTable: null,
+      }[gesture];
+      if (needs === undefined && inserts === undefined) {
+        return true;
+      }
+      if (odr.editing.scope() === "paragraph") {
+        return false;
+      }
+      if (needs !== undefined) {
+        return document.querySelector(needs) !== null;
+      }
+      // of these, a slide takes a picture only
       return (
-        needs === undefined ||
-        (odr.editing.scope() !== "paragraph" &&
-          document.querySelector(needs) !== null)
+        inserts === null ||
+        (offers("data-odr-inserts", inserts) &&
+          (inserts === "picture" || pages().length === 0))
       );
     },
     insertSlide: insertSlide,
     insertTextBox: insertTextBox,
     removeSlide: removeSlide,
     moveSlide: moveSlide,
+    currentSlide: currentSlide,
     removeTable: removeTable,
     insertTable: function (request) {
       finishComposition();
@@ -6324,7 +6574,11 @@
           }
         });
         var view = viewAdapter();
-        if (view) view.restore(step.selectionBefore);
+        if (step.caretBefore !== undefined) {
+          restore(step.caretBefore);
+        } else if (view) {
+          view.restore(step.selectionBefore);
+        }
         odr.editing.changed();
         markFrames();
         return true;

@@ -56,6 +56,8 @@
   var single = document.body.getAttribute("data-odr-page-layout") === "single";
   var shownPage = 0,
     wantedPage = -1;
+  // The block and the offset in it a reading position asked for.
+  var wantedText = null;
 
   function state() {
     return {
@@ -135,13 +137,19 @@
     wasColumn = false;
     wasBackdrop = false;
   }
+  /// The blocks there are now. One a list item or a cell took in is none, so
+  /// `sources` drops it: a point in it belongs to the block around it.
   function collect() {
+    var known = sources;
+    sources = new WeakMap();
     return nodes().map(function (node) {
-      var item = sources.get(node);
-      if (!item) {
-        item = { node: node, offset: 0, views: [], tail: null };
-        sources.set(node, item);
-      }
+      var item = known.get(node) || {
+        node: node,
+        offset: 0,
+        views: [],
+        tail: null,
+      };
+      sources.set(node, item);
       return item;
     });
   }
@@ -555,8 +563,35 @@
   function near() {
     if (current === null) return true;
     // the page to turn to next is there
-    if (single) return pages.length <= Math.max(shownPage, wantedPage) + 2;
+    if (single && pages.length <= Math.max(shownPage, wantedPage) + 2)
+      return true;
+    if (pages.length <= wantedPage + 1) return true;
+    if (wantedText && !laidOut(wantedText.item, wantedText.offset)) return true;
+    if (single) return false;
     return viewportRect(current.node).bottom < window.innerHeight * 3;
+  }
+  function laidOut(item, offset) {
+    var at = queue.indexOf(item);
+    return at < index || (at === index && offset < item.offset);
+  }
+  /// What shows the text at @p offset of the block @p element. Null where it
+  /// is not laid out yet, which this asks for; null as @p element ends that.
+  function reach(element, offset) {
+    var item = element && sources.get(element);
+    wantedText = null;
+    if (!active || !item) return null;
+    if (!laidOut(item, offset)) {
+      wantedText = { item: item, offset: offset };
+      schedule();
+      return null;
+    }
+    return (
+      item.views.find(function (shown) {
+        return view.mapping(shown).end > offset;
+      }) ||
+      item.views[item.views.length - 1] ||
+      null
+    );
   }
   function schedule() {
     if (
@@ -584,7 +619,8 @@
     // Without an edit, a step only adds pages at the frontier: text above it
     // stays put, and pending text below it has no anchor.
     restorePosition = restorePosition || readingPosition(false);
-    var deadline = performance.now() + 6;
+    var deadline =
+      performance.now() + (wantedText || (!single && wantedPage >= 0) ? 40 : 6);
     // A page keeps its height until it is oversized, so only a new or grown
     // page can carry the frontier away; scroll anchoring moves pages only while
     // the frontier is above the viewport, where it stays near either way.
@@ -806,10 +842,12 @@
     pageIndex = Math.max(0, pageIndex - 1);
     while (pageIndex > 0 && next.indexOf(pages[pageIndex].checkpoint.item) < 0)
       --pageIndex;
-    var checkpoint = pages[pageIndex]
-      ? pages[pageIndex].checkpoint
-      : { item: next[0], offset: 0, pendingBreak: false };
-    restartKey = pages[pageIndex] ? pages[pageIndex].layout : "root";
+    // The first page starts at the first block, which may be a new one.
+    var checkpoint =
+      pageIndex > 0
+        ? pages[pageIndex].checkpoint
+        : { item: next[0], offset: 0, pendingBreak: false };
+    restartKey = pageIndex > 0 ? pages[pageIndex].layout : "root";
     index = Math.max(0, next.indexOf(checkpoint.item));
     replacingPages = pages.length - pageIndex;
     pages.splice(pageIndex).forEach(function (p) {
@@ -898,6 +936,7 @@
       return active;
     },
     point: projectedPoint,
+    reach: reach,
     update: update,
     pause: pause,
   });

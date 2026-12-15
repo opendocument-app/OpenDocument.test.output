@@ -34,6 +34,7 @@
     sheetCut: "the sheet reaches past what this page renders",
     formulaInvalid: "the formula does not parse",
     array: "cell is part of an array formula",
+    lastPage: "the last page cannot be removed",
     EditConflict: "another participant's edit took what this one changed",
   };
 
@@ -566,6 +567,14 @@
       }
       return event.dataTransfer ? event.dataTransfer.getData("text/plain") : "";
     },
+    /// The css colour that shows @p node's text at automatic, as the next
+    /// render will (`data-odr-automatic-color`).
+    automaticColor: function (node) {
+      var rule = body.getAttribute("data-odr-automatic-color");
+      return rule === "none" || (rule === "link" && node.closest("a") !== null)
+        ? "inherit"
+        : "var(--odr-auto-color,initial)";
+    },
     /// Adjacent code-point boundary for a fallback delete, in UTF-16 offsets.
     characterOffset: function (text, offset, direction) {
       var next = Math.max(0, Math.min(text.length, offset + direction));
@@ -684,6 +693,18 @@
       return false;
     },
 
+    /// The keys `format` takes here; empty where none.
+    formats: function () {
+      if (editable) {
+        for (var i = editors.length - 1; i >= 0; --i) {
+          if (typeof editors[i].formats === "function") {
+            return editors[i].formats();
+          }
+        }
+      }
+      return [];
+    },
+
     /// Formats the selection; false if refused. Text accepts `bold`, `italic`,
     /// `underline`, `strikethrough` (booleans), `size` (e.g. `14pt`), `color`,
     /// `highlight`, `font` (a family name) and `position` (`normal`, `super`
@@ -742,7 +763,7 @@
     },
 
     /// Inserts a comment holding `text`, one line without tabs, by `author`,
-    /// dated now, at the caret of a text page; a selection is replaced first.
+    /// dated now, at the caret of a text page, or after what is selected.
     /// Its text then edits in its popover; the selection or Backspace takes
     /// it away. False where refused.
     insertComment: function (request) {
@@ -788,10 +809,22 @@
     },
 
     /// Puts the `page`-th slide, else the selected one, else the current one,
-    /// at `index` among the slides, counted after the move. False where
-    /// refused.
+    /// at `index` among the slides, counted after the move, or `by` places
+    /// from where it is, negative towards the first. False where refused.
     moveSlide: function (request) {
       return delegate("moveSlide", request || {});
+    },
+
+    /// The index of the slide that `removeSlide`, `moveSlide` and
+    /// `insertSlide` take without one: the selected one while any of it is in
+    /// the viewport, else the current one. Null where there is none.
+    currentSlide: function () {
+      for (var i = editors.length - 1; i >= 0; --i) {
+        if (typeof editors[i].currentSlide === "function") {
+          return editors[i].currentSlide();
+        }
+      }
+      return null;
     },
 
     /// Removes the table the caret is in, with the frame it is all of. False
