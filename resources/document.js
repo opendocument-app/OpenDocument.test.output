@@ -28,7 +28,7 @@
 
   function withView(action) {
     var view = viewAdapter();
-    if (!view) return action();
+    view = view || plainView;
     var before = view.capture(),
       first = done.length;
     view.begin();
@@ -45,6 +45,28 @@
       view.end();
     }
   }
+
+  // the selection in the document's own elements, where no view projects them
+  var plainView = {
+    begin: function () {},
+    end: function () {},
+    capture: function () {
+      var at = window.getSelection();
+      if (at === null || at.anchorNode === null) return null;
+      var anchor = placeOf(at.anchorNode, at.anchorOffset, "start");
+      var focus = placeOf(at.focusNode, at.focusOffset, "end");
+      return anchor && focus ? { anchor: anchor, focus: focus } : null;
+    },
+    restore: function (at) {
+      if (!at) return;
+      var point = function (place) {
+        return place.run === null ? [place.paragraph, 0] : pointIn(place);
+      };
+      var a = point(at.anchor);
+      var f = point(at.focus);
+      window.getSelection().setBaseAndExtent(a[0], a[1], f[0], f[1]);
+    },
+  };
 
   function selectSource(range) {
     var view = viewAdapter();
@@ -912,17 +934,30 @@
   }
 
   /// The nearest top-level list before @p top that numbers its first level,
-  /// null where there is none.
+  /// one that counts with it if there is any, null where there is none.
   function numberedBefore(top) {
     var found = null;
+    var shared = null;
+    var family = definitionOf(top).family;
+    var own = Array.prototype.find.call(top.children, itemCounted);
+    var counter = own === undefined ? undefined : countOf(own).counter;
     var lists = root.querySelectorAll("div.odr-list[data-odr-list]");
     for (var i = 0; i < lists.length && lists[i] !== top; ++i) {
       var first = definitionOf(lists[i]).levels[0];
       if (first !== undefined && isOrdered(first.format)) {
         found = lists[i];
+        if (
+          family !== undefined
+            ? definitionOf(found).family === family
+            : Array.prototype.some.call(found.children, function (item) {
+                return itemCounted(item) && countOf(item).counter === counter;
+              })
+        ) {
+          shared = found;
+        }
       }
     }
-    return found;
+    return shared || found;
   }
 
   /// Makes the items from @p item on that count with it, and their lists,
@@ -1147,7 +1182,7 @@
     step.gesture = gesture;
     done.push(step);
     undone.length = 0;
-    remember(odr.editing.submit(step.ops), step.ops, function () {
+    sent.remember(odr.editing.submit(step.ops), step.ops, function () {
       step.revert();
       done.splice(done.lastIndexOf(step), 1);
     });
@@ -1158,25 +1193,7 @@
 
   // ------------------------------------------------------------- streaming
 
-  // what this page sent and the session has not answered yet, oldest first,
-  // each with how to take it back should the session refuse it: `takeBack`
-  // puts the page back, until another participant's edit lands after it;
-  // then `inverse`, the ops that take it back, rewritten past that edit,
-  // null where one of them has none
-  var sent = [];
-
-  /// Keeps how to take back @p ops, which went out in @p transaction;
-  /// nothing where the page is not connected.
-  function remember(transaction, ops, takeBack) {
-    if (transaction !== null) {
-      var inverse = [];
-      for (var i = ops.length - 1; i >= 0 && inverse !== null; --i) {
-        var op = invertOp(ops[i]);
-        inverse = op === null ? null : inverse.concat([op]);
-      }
-      sent.push({ transaction: transaction, takeBack: takeBack, inverse: inverse });
-    }
-  }
+  var sent = odr.editing.sentLog(invertOp, applyRemote);
 
   // the run a merge's paragraph ended with, which its inverse splits after
   var merges = new WeakMap();
@@ -1323,7 +1340,7 @@
         return remoteTableStep(op);
       case "insertImage":
         if (op.page !== undefined) {
-          return placeImage(byId(op.page), op, op.id);
+          return placeImage(pageById(op.page), op, op.id);
         }
         if (op.parent !== undefined) {
           return insertImage(byId(op.parent), "parent", op, op.id);
@@ -1465,6 +1482,15 @@
     return run;
   }
 
+  /// The slide or drawing page of id @p id.
+  function pageById(id) {
+    var page = document.querySelector('[data-odr-page="' + id + '"]');
+    if (page === null) {
+      throw new Error("no page " + id);
+    }
+    return page;
+  }
+
   /// Puts back what another participant removed, the element @p id names or
   /// one that holds it.
   function restoreStep(id) {
@@ -1556,7 +1582,8 @@
     var ops = [];
     for (var i = 0; i < steps.length; ++i) {
       for (var j = 0; j < steps[i].ops.length; ++j) {
-        var again = invertOp(invertOp(steps[i].ops[j]));
+        var inverse = invertOp(steps[i].ops[j]);
+        var again = inverse === null ? null : invertOp(inverse);
         if (again === null) {
           return null;
         }
@@ -2487,8 +2514,6 @@
     return copy;
   }
 
-  /// Splits @p paragraph after @p after - one of its runs, or null to move
-  /// everything. Every span and link on the way up is split too.
   /// No `after` splits before every child, stated as an absent key.
   function splitOp(paragraph, after, id) {
     var op = { op: "splitParagraph", paragraph: idOf(paragraph), id: id };
@@ -2498,6 +2523,8 @@
     return op;
   }
 
+  /// Splits @p paragraph after @p after - one of its runs, or null to move
+  /// everything. Every span and link on the way up is split too.
   function splitParagraph(paragraph, after, given) {
     var id = given === undefined ? mint() : given;
     var undoLog = [];
@@ -2920,7 +2947,12 @@
 
   function runsBetween(from, to) {
     var all = allRuns();
-    return all.slice(all.indexOf(from), all.indexOf(to) + 1);
+    var note = from.closest("x-annotation");
+    return all
+      .slice(all.indexOf(from), all.indexOf(to) + 1)
+      .filter(function (run) {
+        return run.closest("x-annotation") === note;
+      });
   }
 
   var numberFormats = [
@@ -2984,7 +3016,28 @@
         if (!offers("data-odr-formats", key)) {
           return false;
         }
-        if (key === "align") {
+        if (key === "color" || key === "highlight") {
+          if (
+            style[key] !== null &&
+            !(
+              typeof style[key] === "string" &&
+              /^#[0-9a-f]{6}$/i.test(style[key])
+            )
+          ) {
+            return false;
+          }
+        } else if (key === "size") {
+          if (
+            !FIXED_LENGTH.test(style.size) ||
+            !(parseFloat(style.size) > 0)
+          ) {
+            return false;
+          }
+        } else if (toggles.indexOf(key) !== -1) {
+          if (typeof style[key] !== "boolean") {
+            return false;
+          }
+        } else if (key === "align") {
           if (alignments.indexOf(style.align) === -1) {
             return false;
           }
@@ -3110,9 +3163,9 @@
     }
 
     // an end that covers none of its run steps over to the next one
-    var all = allRuns();
-    var from = all.indexOf(start.run);
-    var to = all.indexOf(end.run);
+    var all = runsBetween(start.run, end.run);
+    var from = 0;
+    var to = all.length - 1;
     var first = start.run;
     var last = end.run;
     var startOffset = start.offset;
@@ -3173,7 +3226,7 @@
   var pendingAt = null;
 
   function isCollapsed(at) {
-    return at.start.run === at.end.run && at.start.offset === at.end.offset;
+    return samePlace(at.start, at.end);
   }
 
   function samePlace(a, b) {
@@ -3809,7 +3862,13 @@
     }
     var pressed = modelOf(event.target);
     var picture = pressed === null ? null : pictureOf(pressed, root);
-    if (picture !== null) {
+    // a comment, a table and a shape have text of their own, where a press
+    // puts the caret; a shape is selected beside it
+    if (
+      picture !== null &&
+      !/^(X-ANNOTATION|TABLE)$/.test(picture.tagName) &&
+      !picture.contains(pressed.closest("x-p"))
+    ) {
       event.preventDefault();
       selectWhole(picture);
     }
@@ -4108,6 +4167,21 @@
     );
   }
 
+  /// Whether nothing shows in @p paragraph ahead of the caret, which is in it
+  /// and not in a run.
+  function leadsNothing(paragraph) {
+    var selection = window.getSelection();
+    if (selection.rangeCount === 0 || !paragraph.contains(selection.focusNode)) {
+      return showsNothing(paragraph);
+    }
+    var ahead = document.createRange();
+    ahead.setStart(paragraph, 0);
+    ahead.setEnd(selection.focusNode, selection.focusOffset);
+    return (
+      !holdsContent(ahead) && ahead.cloneContents().querySelector("img") === null
+    );
+  }
+
   /// The boundary between the paragraph @p from and the next, @p to. Either
   /// may hold no run where it shows nothing, as Enter at a paragraph's end
   /// leaves one; null where one holds content no run carries.
@@ -4350,7 +4424,7 @@
     if (between === null) {
       return null;
     }
-    if (start.run !== end.run) {
+    if (start.run !== end.run || start.paragraph !== end.paragraph) {
       // the far end has to be a run, and what lies between has to be text
       if (start.run === null || end.run === null) {
         return null;
@@ -4868,10 +4942,92 @@
   // the runs the browser may write into, each with the text it held before
   var unrecorded = [];
   var compositionGesture = null;
+  // between its start and its end the caret is the browser's: WebKit gives a
+  // composition up where a script moves it
+  var composing = false;
+  // where WebKit took composed text away to put the final text in
+  var committing = null;
+
+  /// Puts the caret into @p run, which holds no text. The browser keeps none in
+  /// an empty run and would write beside it; it takes the `<br>` away as it
+  /// writes.
+  function caretInEmpty(run) {
+    run.textContent = "";
+    run.appendChild(document.createElement("br"));
+    var range = document.createRange();
+    range.setStart(run, 0);
+    range.collapse(true);
+    selectSource(range);
+  }
+
+  /// Gives the browser a run to write into where the caret's line is empty: no
+  /// operation can name text beside the runs.
+  function openRun() {
+    var at = rangeOf({});
+    if (!at || !isCollapsed(at)) {
+      return;
+    }
+    var paragraph = at.start.paragraph;
+    var run = at.start.run;
+    if (paragraph.textContent !== "" || paragraph.querySelector("img,br[data-odr-id]")) {
+      return;
+    }
+    if (run === null) {
+      gesture += 1;
+      run = perform(appendRun(paragraph, "")).run;
+      // the first text goes with it in one undo
+      compositionGesture = gesture;
+    }
+    caretInEmpty(run);
+  }
+
+  /// Takes what the selection covers past its first run, so the browser writes
+  /// over text of one run: over more it takes runs away, joins paragraphs and
+  /// writes beside the runs. Where that is refused the text goes to one end, as
+  /// a composition cannot be cancelled.
+  function narrowToRun() {
+    var at = rangeOf({});
+    if (
+      !at ||
+      (at.lineBreak === undefined &&
+        at.boundary !== true &&
+        at.start.run === at.end.run &&
+        at.start.paragraph === at.end.paragraph)
+    ) {
+      return;
+    }
+    var run = at.lineBreak === undefined ? at.start.run : null;
+    var kept = run === null ? "" : run.textContent.slice(at.start.offset);
+    gesture += 1;
+    var outside = outOfScope(at);
+    var caret = outside ? null : replaceRange(at, kept);
+    if (caret === null) {
+      refuse(null, outside ? "outOfScope" : "range", at);
+      restore(at.start.run === null ? at.end : at.start);
+      return;
+    }
+    // the first text goes with it in one undo
+    compositionGesture = gesture;
+    restore(caret);
+    if (kept !== "") {
+      var range = document.createRange();
+      range.setStart.apply(range, pointIn(at.start));
+      range.setEnd.apply(range, pointIn(caret));
+      selectSource(range);
+    }
+  }
 
   function beginComposition() {
     var view = viewAdapter();
-    if (!view || view.isComposing()) return true;
+    if (!view) {
+      if (composing) return true;
+      withView(function () {
+        narrowToRun();
+        openRun();
+      });
+      return true;
+    }
+    if (view.isComposing()) return true;
     var at = rangeOf({});
     if (!at || outOfScope(at)) {
       refuse(null, at ? "outOfScope" : "range", at);
@@ -4879,10 +5035,15 @@
     }
     if (!isCollapsed(at) || at.start.run === null) {
       var caret;
+      var run = at.lineBreak === undefined && at.boundary !== true ? at.start.run : null;
+      var from = at.start.offset;
+      var until = run === at.end.run ? at.end.offset : undefined;
+      var kept = run === null ? "" : run.textContent.slice(from, until);
       withView(function () {
         gesture += 1;
         compositionGesture = gesture;
-        caret = replaceRange(at, "");
+        // the browser writes over what is left selected, in its run
+        caret = replaceRange(at, kept);
         if (caret && caret.run === null) {
           var inserted = perform(appendRun(caret.paragraph, ""));
           caret.run = inserted.run;
@@ -4893,6 +5054,15 @@
         compositionGesture = null;
         refuse(null, "range", at);
         return false;
+      }
+      var to = from + kept.length;
+      if (kept !== "" && !view.selectInFragment(run, from, to)) {
+        // it lies on two pages
+        withView(function () {
+          var end = { run: run, offset: to, paragraph: at.start.paragraph };
+          caret = replaceRange({ start: at.start, end: end }, "");
+          restore(caret);
+        });
       }
     }
     if (view.compositionStart()) return true;
@@ -4931,27 +5101,75 @@
   if (odr.documentView) odr.documentView.finishComposition = finishComposition;
 
   function watch(run) {
-    if (run === null) {
-      return;
-    }
     for (var i = 0; i < unrecorded.length; ++i) {
       if (unrecorded[i].run === run) {
         return;
       }
     }
-    var view = viewAdapter();
+    // WebKit takes a paragraph away with its last text
+    var places = [];
+    for (var node = run; node !== root; node = node.parentNode) {
+      places.unshift({ node: node, parent: node.parentNode, next: node.nextSibling });
+    }
     unrecorded.push({
       run: run,
+      paragraph: paragraphOf(run),
+      places: places,
       before: run.textContent,
-      selection: view ? view.capture() : null,
+      // the first one's is what undo goes back to
+      selection: unrecorded.length ? null : (viewAdapter() || plainView).capture(),
     });
   }
 
+  /// All runs of the paragraph: beside an empty run the browser writes into the
+  /// next one that holds text.
   function watchSelection() {
     var at = rangeOf({});
     if (at) {
-      watch(at.start.run);
-      watch(at.end.run);
+      runsOf(at.start.paragraph).forEach(watch);
+      runsOf(at.end.paragraph).forEach(watch);
+    }
+  }
+
+  /// The browser takes a run away with the last of its text. The file keeps it,
+  /// and so does the page, for what is typed next.
+  function putRunBack(entry) {
+    // a paragraph goes too only where WebKit takes composed text away
+    if (committing === null && !entry.paragraph.isConnected) {
+      return;
+    }
+    // it may have gone with its text still in it, and a `<br>` in its place
+    entry.run.textContent = "";
+    entry.places.forEach(function (place) {
+      if (place.node.parentNode !== place.parent) {
+        var next = place.next;
+        place.parent.insertBefore(
+          place.node,
+          next !== null && next.parentNode === place.parent ? next : null
+        );
+      }
+    });
+    var paragraph = entry.paragraph;
+    Array.prototype.filter.call(paragraph.childNodes, isLineBox).forEach(function (box) {
+      box.remove();
+    });
+    refreshLineBox(paragraph);
+  }
+
+  /// Puts the final text where the composed was, which WebKit may have taken
+  /// away with its run; under a view the source still holds it. One undo takes
+  /// both.
+  function commitComposition(text) {
+    var at = committing;
+    var view = viewAdapter();
+    committing = null;
+    gesture = at.gesture;
+    withView(function () {
+      restore(replaceRange({ start: at.start, end: view ? at.end : at.start }, text));
+    });
+    if (view) {
+      view.compositionEnd(true);
+      compositionGesture = null;
     }
   }
 
@@ -4959,6 +5177,17 @@
   function recordWritten() {
     var before = unrecorded.length ? unrecorded[0].selection : null;
     var changes = [];
+    var first = null;
+    // the last first, as each goes ahead of what followed it
+    unrecorded.slice().reverse().forEach(function (entry) {
+      if (!entry.run.isConnected) {
+        putRunBack(entry);
+        first = entry.run;
+      }
+    });
+    if (first !== null && first.isConnected && paragraphOf(first).textContent === "") {
+      caretInEmpty(first);
+    }
     for (var i = 0; i < unrecorded.length; ++i) {
       var entry = unrecorded[i];
       var after = entry.run.textContent;
@@ -4994,14 +5223,18 @@
         });
       }
     });
+    if (!viewAdapter()) compositionGesture = null;
   }
 
   root.addEventListener("compositionstart", function (event) {
+    composing = false;
+    committing = null;
     if (odr.editing.isEnabled()) {
       if (!beginComposition()) {
         abortComposition(event);
         return;
       }
+      composing = true;
       watchSelection();
     }
   });
@@ -5009,6 +5242,8 @@
   root.addEventListener("input", function (event) {
     if (odr.editing.isEnabled()) {
       var view = viewAdapter();
+      // the view may have lost the run, and the final text is to come
+      if (view && committing) return;
       if (view) view.compositionSync();
       withView(recordWritten);
       if (view && !event.isComposing) {
@@ -5020,13 +5255,17 @@
 
   // for a browser that writes a composition without an `input` for it
   root.addEventListener("compositionend", function () {
+    composing = false;
     if (odr.editing.isEnabled()) {
       var view = viewAdapter();
+      // taken away, and nothing put in
+      if (view && committing) commitComposition("");
       if (view) view.compositionSync();
       withView(recordWritten);
       if (view) view.compositionEnd();
       compositionGesture = null;
     }
+    committing = null;
   });
 
   root.addEventListener("beforeinput", function (event) {
@@ -5108,19 +5347,35 @@
         abortComposition(event);
         return;
       }
-      at = rangeOf({});
-      if (at === null) {
-        watchSelection();
-      } else {
-        watch(at.start.run);
-        watch(at.end.run);
+      if (type === "insertFromComposition" && committing && event.cancelable) {
+        event.preventDefault();
+        commitComposition(odr.editing.insertedText(event));
+        return;
+      }
+      watchSelection();
+      if (type === "deleteCompositionText" && at !== null && at.end.run !== null) {
+        // a view keeps one gesture for all of a composition
+        if (compositionGesture === null) compositionGesture = gesture;
+        committing = {
+          // the start may be stated as the end of the run before
+          start: at.start.run === at.end.run ? at.start : { run: at.end.run, offset: 0, paragraph: at.end.paragraph },
+          end: at.end,
+          gesture: compositionGesture,
+        };
       }
       return;
     }
 
-    if (at === null) {
-      // a selected object goes with a delete and takes no text
-      var whole = selectedWhole();
+    // a selected object goes with a delete and takes no text; alone in its
+    // paragraph it has no run to name it by
+    var alone =
+      at === null ||
+      (at.lineBreak === undefined &&
+        at.boundary !== true &&
+        at.start.run === null &&
+        samePlace(at.start, at.end));
+    var whole = alone ? selectedWhole() : null;
+    if (at === null || whole !== null) {
       if (whole !== null) {
         event.preventDefault();
         if (/^delete/.test(type)) {
@@ -5245,7 +5500,9 @@
       opening !== null &&
       listOf(opening) !== null &&
       (at.start.run === null ||
-        (at.start.offset === 0 && runsOf(opening)[0] === at.start.run))
+        (at.start.offset === 0 &&
+          runsOf(opening)[0] === at.start.run &&
+          !holdsContent(gapOf(opening, null, at.start.run))))
     ) {
       event.preventDefault();
       perform(setParagraphList(opening, null));
@@ -5347,8 +5604,6 @@
     restore(caret);
     return true;
   }
-
-  // ------------------------------------------------------------------ mode
 
   // -------------------------------------------------------------- structure
 
@@ -5462,7 +5717,6 @@
     }
   }
 
-  /// Whether a structure gesture may go ahead, refusing where not.
   /// Whether a structural edit may go ahead; @p insert names what it puts
   /// in, which the file has to take.
   function structureAllowed(detail, insert) {
@@ -6082,10 +6336,6 @@
     return true;
   }
 
-  /// A table of @p request `{rows, columns}` (2 by 2) at the caret, as Word
-  /// puts one: before the paragraph the caret opens, else before the half a
-  /// split there leaves after it; the caret goes into its first cell. Only
-  /// the body takes one.
   /// Inserts rows (@p rows) or columns, `request.count` of them (1 by
   /// default), before the caret's cell or after it with `request.after`; or
   /// removes the rows or columns the caret's cell spans.
@@ -6160,6 +6410,10 @@
     });
   }
 
+  /// A table of @p request `{rows, columns}` (2 by 2) at the caret, as Word
+  /// puts one: before the paragraph the caret opens, else before the half a
+  /// split there leaves after it; the caret goes into its first cell. Only
+  /// the body takes one.
   function insertTable(request) {
     var rows = request.rows === undefined ? 2 : request.rows;
     var columns = request.columns === undefined ? 2 : request.columns;
@@ -6193,8 +6447,9 @@
     var runs = runsOf(paragraph);
     var opens =
       isCollapsed(at) &&
-      (at.start.run === null ||
-        (at.start.run === runs[0] && at.start.offset === 0));
+      (at.start.run === null
+        ? leadsNothing(paragraph)
+        : at.start.run === runs[0] && at.start.offset === 0);
     var before = opens ? paragraph : null;
     if (before === null) {
       var split = splitAt(at);
@@ -6376,11 +6631,17 @@
       dropPending();
       root.removeAttribute("contenteditable");
       markActiveFrame();
+      markSelectedFrame();
     },
     operations: operations,
     connect: function (id) {
       client = id;
-      sent = [];
+      sent.clear();
+      if (undone.length > 0) {
+        undone.length = 0;
+        // a host shows whether there is a redo
+        odr.editing.changed();
+      }
     },
     applyRemote: applyRemote,
     presence: presence,
@@ -6393,56 +6654,13 @@
       recordWritten();
     },
     disconnect: function () {
-      sent = [];
+      sent.clear();
     },
-    acknowledged: function (transaction) {
-      sent = sent.filter(function (entry) {
-        return entry.transaction > transaction;
-      });
-    },
-    /// One take-back for what @p event's transaction sent, its inverse
-    /// rewritten past the ops another participant's edit ran as after it.
-    rebase: function (event) {
-      var inverse = [];
-      var at = -1;
-      for (var i = sent.length - 1; i >= 0; --i) {
-        if (sent[i].transaction === event.transaction) {
-          inverse =
-            inverse === null || sent[i].inverse === null
-              ? null
-              : inverse.concat(sent[i].inverse);
-          sent.splice(i, 1);
-          at = i;
-        }
-      }
-      if (at === -1) {
-        return;
-      }
-      if (inverse !== null) {
-        var moved = event.transform(inverse, event.ops, true);
-        inverse = moved === null || moved.conflict ? null : moved.ops;
-      }
-      sent.splice(at, 0, {
-        transaction: event.transaction,
-        takeBack: null,
-        inverse: inverse,
-      });
-    },
-    /// Takes back what the refused @p transactions sent, newest first.
-    /// False where one has no inverse past another participant's edit.
+    acknowledged: sent.acknowledged,
+    rebase: sent.rebase,
     rollback: function (transactions) {
       dropPending();
-      var taken = true;
-      for (var i = sent.length - 1; i >= 0; --i) {
-        if (transactions.indexOf(sent[i].transaction) !== -1) {
-          if (sent[i].takeBack !== null) {
-            sent[i].takeBack();
-          } else if (sent[i].inverse === null || !applyRemote(sent[i].inverse)) {
-            taken = false;
-          }
-          sent.splice(i, 1);
-        }
-      }
+      var taken = sent.rollback(transactions);
       markFrames();
       return taken;
     },
@@ -6566,17 +6784,17 @@
           step.revert();
           undone.push(step);
         }
-        remember(odr.editing.submit(inverse), inverse, function () {
+        sent.remember(odr.editing.submit(inverse), inverse, function () {
           for (var i = 0; i < steps.length; ++i) {
             steps[i].apply();
             undone.splice(undone.lastIndexOf(steps[i]), 1);
             done.push(steps[i]);
           }
         });
-        var view = viewAdapter();
+        var view = viewAdapter() || plainView;
         if (step.caretBefore !== undefined) {
           restore(step.caretBefore);
-        } else if (view) {
+        } else {
           view.restore(step.selectionBefore);
         }
         odr.editing.changed();
@@ -6607,15 +6825,14 @@
           step.apply();
           done.push(step);
         }
-        remember(odr.editing.submit(again), again, function () {
+        sent.remember(odr.editing.submit(again), again, function () {
           for (var i = steps.length - 1; i >= 0; --i) {
             steps[i].revert();
             done.splice(done.lastIndexOf(steps[i]), 1);
             undone.push(steps[i]);
           }
         });
-        var view = viewAdapter();
-        if (view) view.restore(step.selectionAfter);
+        (viewAdapter() || plainView).restore(step.selectionAfter);
         odr.editing.changed();
         markFrames();
         return true;

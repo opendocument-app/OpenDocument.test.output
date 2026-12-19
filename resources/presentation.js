@@ -18,11 +18,15 @@
   // the seconds after which the shown slide goes on by itself, or null
   var advance = null;
 
-  function arm() {
+  // @p playing is how long the builds of the step take, which go first.
+  function arm(playing) {
     if (advance !== null)
-      timer = setTimeout(function () {
-        step(1);
-      }, advance * 1000);
+      timer = setTimeout(
+        function () {
+          step(1);
+        },
+        Math.max(advance, playing) * 1000,
+      );
   }
   var showing = null;
   var overflow = "";
@@ -84,7 +88,10 @@
     clone.style.margin = "0";
     clone.style.transformOrigin = "0 0";
     var layer = document.createElement("div");
-    layer.setAttribute("style", "position:absolute;inset:0;overflow:hidden");
+    layer.setAttribute(
+      "style",
+      "position:absolute;top:0;right:0;bottom:0;left:0;overflow:hidden",
+    );
     layer.appendChild(clone);
     return layer;
   }
@@ -111,6 +118,23 @@
     down: "inset(0 0 100% 0)",
   };
 
+  // What plays now. Chrome before 84, which Android 8 to 11 ship, has neither
+  // `getAnimations` nor `finished`.
+  var playing = [];
+
+  // Resolves once the animation ends, or is ended.
+  function animate(element, keyframes, timing) {
+    var animation = element.animate(keyframes, timing);
+    playing.push(animation);
+    return new Promise(function (resolve) {
+      animation.onfinish = animation.oncancel = function () {
+        var i = playing.indexOf(animation);
+        if (i >= 0) playing.splice(i, 1);
+        resolve();
+      };
+    });
+  }
+
   // Plays @p transition from the layer @p from to @p to; resolves at its end.
   function play(transition, from, to) {
     var timing = {
@@ -120,49 +144,45 @@
     var to_ = offsets[transition.direction] || offsets.left;
     var shift = "translate(" + to_[0] + "," + to_[1] + ")";
     var back = "translate(" + negate(to_[0]) + "," + negate(to_[1]) + ")";
-    var animations = [];
-    function animate(layer, keyframes) {
-      animations.push(layer.animate(keyframes, timing));
+    var ends = [];
+    function move(layer, keyframes) {
+      ends.push(animate(layer, keyframes, timing));
     }
     switch (transition.effect) {
       case "fade":
-        animate(to, [{ opacity: 0 }, { opacity: 1 }]);
+        move(to, [{ opacity: 0 }, { opacity: 1 }]);
         break;
       case "push":
-        animate(to, [{ transform: back }, { transform: "none" }]);
-        animate(from, [{ transform: "none" }, { transform: shift }]);
+        move(to, [{ transform: back }, { transform: "none" }]);
+        move(from, [{ transform: "none" }, { transform: shift }]);
         break;
       case "cover":
-        animate(to, [{ transform: back }, { transform: "none" }]);
+        move(to, [{ transform: back }, { transform: "none" }]);
         break;
       case "uncover":
         screen.appendChild(from);
-        animate(from, [{ transform: "none" }, { transform: shift }]);
+        move(from, [{ transform: "none" }, { transform: shift }]);
         break;
       case "wipe":
-        animate(to, [
+        move(to, [
           { clipPath: wipes[transition.direction] || wipes.left },
           { clipPath: "inset(0)" },
         ]);
         break;
       case "split":
-        animate(to, [
+        move(to, [
           { clipPath: "inset(0 50% 0 50%)" },
           { clipPath: "inset(0)" },
         ]);
         break;
       case "zoom":
-        animate(to, [
+        move(to, [
           { transform: "scale(0)", opacity: 0 },
           { transform: "none", opacity: 1 },
         ]);
         break;
     }
-    return Promise.all(
-      animations.map(function (animation) {
-        return animation.finished.catch(function () {});
-      }),
-    );
+    return Promise.all(ends);
   }
 
   function negate(offset) {
@@ -179,7 +199,7 @@
     clearTimeout(timer);
     timer = null;
     if (screen === null) return;
-    screen.getAnimations({ subtree: true }).forEach(function (animation) {
+    playing.splice(0).forEach(function (animation) {
       animation.finish();
     });
     Array.prototype.slice.call(screen.children).forEach(function (layer) {
@@ -252,9 +272,11 @@
   }
 
   // Plays the builds of step @p n, and leaves the slide as it is after it.
+  // Answers the seconds they take.
   function build(n) {
+    var seconds = 0;
     arrange(n);
-    if (still()) return;
+    if (still()) return seconds;
     builds.forEach(function (build) {
       build.list.forEach(function (animation) {
         if (animation.step !== n || animation.kind === "emphasis") return;
@@ -271,7 +293,8 @@
           });
         }
         if (exit) keyframes.reverse();
-        build.target.animate(keyframes, {
+        seconds = Math.max(seconds, animation.delay + animation.duration);
+        animate(build.target, keyframes, {
           duration: Math.max(animation.duration * 1000, 1),
           delay: animation.delay * 1000,
           easing: "ease-out",
@@ -280,6 +303,7 @@
         });
       });
     });
+    return seconds;
   }
 
   // Shows slide @p i; going on, with the transition it comes in by, else, at
@@ -324,8 +348,7 @@
         return played.then(function () {
           if (showing !== token || overlay === null) return;
           settle();
-          if (!end) build(0);
-          arm();
+          arm(end ? 0 : build(0));
         });
       });
   }
@@ -341,8 +364,7 @@
       settle();
       stepped = to;
       if (direction > 0) {
-        build(to);
-        arm();
+        arm(build(to));
       } else arrange(to);
       changed();
       return true;
@@ -383,16 +405,25 @@
       default:
         handled = false;
     }
-    if (handled) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    }
+    if (handled) swallow(event);
+  }
+
+  // Typing would edit the view behind the show, where its caret still is. A
+  // composition cannot be stopped, so the editor has to hear of it.
+  function onInput(event) {
+    if (event.cancelable) swallow(event);
+  }
+
+  function swallow(event) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }
 
   // A tap on the left third goes back, anywhere else forward; a swipe goes
   // the way it is drawn.
   var down = null;
   function onDown(event) {
+    if (event.button !== 0 || !event.isPrimary) return;
     down = { x: event.clientX, y: event.clientY };
   }
   function onUp(event) {
@@ -421,8 +452,9 @@
         overlay.className = "odr-presentation";
         overlay.setAttribute(
           "style",
-          "position:fixed;inset:0;z-index:2147483647;overflow:hidden;" +
-            "background:#000;user-select:none;-webkit-user-select:none;" +
+          "position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483647;" +
+            "overflow:hidden;" +
+            "background:#000!important;user-select:none;-webkit-user-select:none;" +
             "touch-action:none",
         );
         screen = document.createElement("div");
@@ -439,6 +471,7 @@
         document.documentElement.style.overflow = "hidden";
         document.body.setAttribute("data-odr-presenting", "");
         window.addEventListener("keydown", onKey, true);
+        window.addEventListener("beforeinput", onInput, true);
         window.addEventListener("resize", fit);
       }
       show(first);
@@ -448,6 +481,7 @@
       if (overlay === null) return false;
       settle();
       window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("beforeinput", onInput, true);
       window.removeEventListener("resize", fit);
       overlay.remove();
       overlay = screen = current = shown = showing = null;

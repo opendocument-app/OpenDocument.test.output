@@ -19,10 +19,7 @@
     // the steps before it hold another participant's edits, which undo does
     // not reach
     floor: 0,
-    // what this page sent and the session has not answered yet, oldest
-    // first, each with how to take it back: `takeBack` until another
-    // participant's edit lands after it, then `inverse`, rewritten past it
-    sent: [],
+    sent: odr.editing.sentLog(invertOp, applyRemote),
     connected: false,
     // while the page applies another participant's ops: what the editors
     // record then is not sent
@@ -36,7 +33,7 @@
       shared.history.push(entry);
       shared.undone = [];
       if (!shared.remote) {
-        remember(odr.editing.submit(entry.ops), entry.ops, function () {
+        shared.sent.remember(odr.editing.submit(entry.ops), entry.ops, function () {
           entry.undo();
           shared.history.splice(shared.history.lastIndexOf(entry), 1);
         });
@@ -284,31 +281,6 @@
     }
   }
 
-  /// The ops that take @p ops back, last first; null where one has none.
-  function inverseOf(ops) {
-    var inverse = [];
-    for (var i = ops.length - 1; i >= 0; --i) {
-      var op = invertOp(ops[i]);
-      if (op === null) {
-        return null;
-      }
-      inverse.push(op);
-    }
-    return inverse;
-  }
-
-  /// Keeps how to take back @p ops, which went out in @p transaction;
-  /// nothing where the page is not connected.
-  function remember(transaction, ops, takeBack) {
-    if (transaction !== null) {
-      shared.sent.push({
-        transaction: transaction,
-        takeBack: takeBack,
-        inverse: inverseOf(ops),
-      });
-    }
-  }
-
   function editorOf(index) {
     for (var i = 0; i < editors.length; ++i) {
       if (editors[i].index() === index) {
@@ -346,9 +318,7 @@
       shared.floor = shared.history.length;
       shared.undone = [];
     }
-    editors.forEach(function (editor) {
-      editor.repaint();
-    });
+    shared.repaint();
     odr.editing.changed();
     return applied;
   }
@@ -370,6 +340,9 @@
       });
     };
   }
+
+  shared.captureFormulas = onEach("captureFormulas");
+  shared.repaint = onEach("repaint");
 
   function onActive(name) {
     return function (first, second) {
@@ -421,7 +394,7 @@
         return false;
       }
       var entry = shared.history[shared.history.length - 1];
-      var inverse = shared.connected ? inverseOf(entry.ops) : [];
+      var inverse = shared.connected ? odr.editing.inverseOf(entry.ops, invertOp) : [];
       if (inverse === null) {
         odr.editing.refuse("unsupportedEdit", { sheet: entry.sheet });
         return false;
@@ -429,7 +402,7 @@
       shared.history.pop();
       shared.undone.push(entry);
       entry.replay(entry.undo);
-      remember(odr.editing.submit(inverse), inverse, function () {
+      shared.sent.remember(odr.editing.submit(inverse), inverse, function () {
         shared.undone.splice(shared.undone.lastIndexOf(entry), 1);
         shared.history.push(entry);
         entry.redo();
@@ -443,7 +416,7 @@
       var entry = shared.undone.pop();
       shared.history.push(entry);
       entry.replay(entry.redo);
-      remember(odr.editing.submit(entry.ops), entry.ops, function () {
+      shared.sent.remember(odr.editing.submit(entry.ops), entry.ops, function () {
         shared.history.splice(shared.history.lastIndexOf(entry), 1);
         shared.undone.push(entry);
         entry.undo();
@@ -452,17 +425,13 @@
     },
     connect: function () {
       shared.connected = true;
-      shared.sent = [];
+      shared.sent.clear();
     },
     disconnect: function () {
       shared.connected = false;
-      shared.sent = [];
+      shared.sent.clear();
     },
-    acknowledged: function (transaction) {
-      shared.sent = shared.sent.filter(function (entry) {
-        return entry.transaction > transaction;
-      });
-    },
+    acknowledged: shared.sent.acknowledged,
     applyRemote: applyRemote,
     presence: function () {
       return active().presence();
@@ -471,55 +440,13 @@
       var editor = selection.sheet === undefined ? null : editorOf(selection.sheet);
       return editor === null ? null : editor.resolveSelection(selection);
     },
-    /// One take-back for what @p event's transaction sent, its inverse
-    /// rewritten past the ops another participant's edit ran as after it.
-    rebase: function (event) {
-      var inverse = [];
-      var at = -1;
-      for (var i = shared.sent.length - 1; i >= 0; --i) {
-        if (shared.sent[i].transaction === event.transaction) {
-          inverse =
-            inverse === null || shared.sent[i].inverse === null
-              ? null
-              : inverse.concat(shared.sent[i].inverse);
-          shared.sent.splice(i, 1);
-          at = i;
-        }
-      }
-      if (at === -1) {
-        return;
-      }
-      if (inverse !== null) {
-        var moved = event.transform(inverse, event.ops, true);
-        inverse = moved === null || moved.conflict ? null : moved.ops;
-      }
-      shared.sent.splice(at, 0, {
-        transaction: event.transaction,
-        takeBack: null,
-        inverse: inverse,
-      });
-    },
-    /// Takes back what the refused @p transactions sent, newest first.
-    /// False where one has no inverse past another participant's edit.
+    rebase: shared.sent.rebase,
     rollback: function (transactions) {
       editors.forEach(function (editor) {
         editor.close();
       });
-      var taken = true;
-      for (var i = shared.sent.length - 1; i >= 0; --i) {
-        var entry = shared.sent[i];
-        if (transactions.indexOf(entry.transaction) !== -1) {
-          shared.sent.splice(i, 1);
-          if (entry.takeBack !== null) {
-            entry.takeBack();
-          } else if (entry.inverse === null || !applyRemote(entry.inverse)) {
-            taken = false;
-          }
-        }
-      }
-      editors.forEach(function (editor) {
-        editor.repaint();
-      });
+      var taken = shared.sent.rollback(transactions);
+      shared.repaint();
       odr.editing.changed();
       return taken;
     },
@@ -555,9 +482,7 @@
       shared.history = [];
       shared.undone = [];
       shared.floor = 0;
-      editors.forEach(function (editor) {
-        editor.repaint();
-      });
+      shared.repaint();
     },
   });
 })(function (table, shared) {
@@ -653,21 +578,34 @@
     );
   }
 
+  /// The name of the sheet in @p other, as the file spells it.
+  function statedName(other) {
+    return other.getAttribute("data-odr-sheet-name") || "";
+  }
+
   /// Coalesces values and style keys by position, with later writes winning.
   /// Overlapping style operations and structural edits are merge barriers.
-  /// This sheet's steps as the ops a save replays; with @p all, every
-  /// sheet's, in the order taken.
+  /// With @p all, the wire operations. Otherwise this sheet's operations
+  /// and the other sheets' reference moves, tagged with their stable names.
   function coalesced(all) {
     var result = [];
     var byKey = new Map();
     for (var i = 0; i < shared.history.length; ++i) {
-      if (!all && shared.history[i].table !== table) {
-        continue;
-      }
+      var otherSheet = shared.history[i].table !== table;
       var ops = shared.history[i].ops;
       for (var j = 0; j < ops.length; ++j) {
         var op = ops[j];
-        if (STRUCTURE_OPS[op.op] !== undefined || /Sheet$/.test(op.op)) {
+        var structure = STRUCTURE_OPS[op.op] !== undefined;
+        if (!all && otherSheet && !structure) {
+          continue;
+        }
+        if (!all && structure) {
+          op = Object.assign({}, op, {
+            sheetName: statedName(shared.history[i].table),
+            otherSheet: otherSheet,
+          });
+        }
+        if (structure || /Sheet$/.test(op.op)) {
           byKey.clear();
           result.push(op);
           continue;
@@ -713,7 +651,7 @@
   function replay(move) {
     close();
     move();
-    repaintStale();
+    shared.repaint();
     odr.editing.changed();
     reportSelection(true);
   }
@@ -1254,12 +1192,13 @@
     if (formula === null || formulas === null || formulas.module === null) {
       return null;
     }
-    var on = own === undefined ? formulas.name : own;
+    // spelled as `op.sheetName` is: the module folds the case of ASCII alone
+    var on = own === undefined ? statedName(table) : own;
     var key = JSON.stringify([formula, on, op]);
     if (!movedFormulas.has(key)) {
       movedFormulas.set(
         key,
-        formulas.module.move(formula, formulas.syntax, formulas.name, op, on)
+        formulas.module.move(formula, formulas.syntax, op.sheetName, op, on)
       );
     }
     return movedFormulas.get(key);
@@ -1383,8 +1322,11 @@
         // As in native recalculation: position-sensitive formulas can change
         // even when the values they read do not.
         entry.marked = true;
-        entry.at[axis] = movedIndex(op, entry.at[axis]);
         entry.moves.push(op);
+        if (op.otherSheet) {
+          return true;
+        }
+        entry.at[axis] = movedIndex(op, entry.at[axis]);
         entry.reads = entry.reads
           .map(function (box) {
             var span = movedSpan(op, box[low], box[low + 1]);
@@ -1459,7 +1401,7 @@
       savedMoves: [],
       locale: document.body.getAttribute("data-odr-locale") || "",
       booleanWords: null,
-      name: (table.getAttribute("data-odr-sheet-name") || "").toLowerCase(),
+      name: statedName(table).toLowerCase(),
       module: null,
       loading: null,
     };
@@ -3256,6 +3198,7 @@
 
   /// Inserts or deletes @p count rows or columns at @p index as one step.
   function moveLines(axis, insert, index, count) {
+    shared.captureFormulas();
     var plural = axis === "row" ? "Rows" : "Columns";
     var taken = sheetApi[(insert ? "insert" : "delete") + plural](index, count);
     if (taken === null) {
@@ -3278,7 +3221,7 @@
       undo: insert ? takeOut : putBack,
       redo: insert ? putBack : takeOut,
     });
-    repaintStale();
+    shared.repaint();
     odr.editing.changed();
     return true;
   }
@@ -3447,6 +3390,7 @@
     resolveSelection: resolveSelection,
     close: close,
     coalesced: coalesced,
+    captureFormulas: readersOf,
     loadFormulas: loadFormulas,
     setOptions: setSheetOptions,
     getOptions: getSheetOptions,
