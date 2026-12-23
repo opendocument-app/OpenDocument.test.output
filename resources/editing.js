@@ -161,6 +161,17 @@
           transaction: transaction,
           takeBack: takeBack,
           inverse: inverseOf(ops, invert),
+          ops: ops,
+        });
+      },
+      /// Whether an unanswered transaction puts in the element @p id.
+      inserted: function (id) {
+        return sent.some(function (entry) {
+          return entry.ops.some(function (op) {
+            return (
+              /^insert(?!Text$)/.test(op.op) && String(op.id) === id
+            );
+          });
         });
       },
       acknowledged: function (transaction) {
@@ -171,6 +182,7 @@
       /// One take-back for what @p event's transaction sent, its inverse
       /// rewritten past the ops another participant's edit ran as after it.
       rebase: function (event) {
+        var ops = [];
         var inverse = [];
         var at = -1;
         for (var i = sent.length - 1; i >= 0; --i) {
@@ -179,6 +191,7 @@
               inverse === null || sent[i].inverse === null
                 ? null
                 : inverse.concat(sent[i].inverse);
+            ops = sent[i].ops.concat(ops);
             sent.splice(i, 1);
             at = i;
           }
@@ -194,7 +207,18 @@
           transaction: event.transaction,
           takeBack: null,
           inverse: inverse,
+          ops: ops,
         });
+      },
+      /// The ops `rollback` of @p transactions runs, null where one has none.
+      inverses: function (transactions) {
+        return sent.reduceRight(function (ops, entry) {
+          return transactions.indexOf(entry.transaction) === -1
+            ? ops
+            : ops === null || entry.inverse === null
+              ? null
+              : ops.concat(entry.inverse);
+        }, []);
       },
       /// Takes back what the refused @p transactions sent, newest first. False
       /// where one has no inverse past another participant's edit.
@@ -208,6 +232,9 @@
               entry.takeBack();
             } else if (entry.inverse === null || !apply(entry.inverse)) {
               taken = false;
+            }
+            if (entry.inverse !== null) {
+              movePeers(entry.inverse);
             }
           }
         }
@@ -994,6 +1021,34 @@
         ? "inherit"
         : "var(--odr-auto-color,initial)";
     },
+    /// What turns @p before into @p after: `inserted` takes the place of
+    /// `deleted` at `offset`, in UTF-16 code units.
+    textDifference: function (before, after) {
+      var start = 0;
+      var limit = Math.min(before.length, after.length);
+      while (start < limit && before[start] === after[start]) {
+        ++start;
+      }
+      var end = 0;
+      while (
+        end < limit - start &&
+        before[before.length - 1 - end] === after[after.length - 1 - end]
+      ) {
+        ++end;
+      }
+      // core refuses an offset inside a surrogate pair
+      if (start > 0 && /[\uDC00-\uDFFF]/.test(before[start])) {
+        --start;
+      }
+      if (end > 0 && /[\uD800-\uDBFF]/.test(before[before.length - end - 1])) {
+        --end;
+      }
+      return {
+        offset: start,
+        deleted: before.slice(start, before.length - end),
+        inserted: after.slice(start, after.length - end),
+      };
+    },
     /// Adjacent code-point boundary for a fallback delete, in UTF-16 offsets.
     characterOffset: function (text, offset, direction) {
       var next = Math.max(0, Math.min(text.length, offset + direction));
@@ -1022,6 +1077,8 @@
     },
     disable: function () {
       if (editing) {
+        // while an editor still takes what is open
+        tell("finish");
         editing = false;
         setTool(null);
         tell("disable");
@@ -1128,14 +1185,8 @@
       return [];
     },
 
-    /// Formats the selection; false if refused. Text accepts `bold`, `italic`,
-    /// `underline`, `strikethrough` (booleans), `size` (e.g. `14pt`), `color`,
-    /// `highlight`, `font` (a family name) and `position` (`normal`, `super`
-    /// or `sub`). Paragraphs/cells accept `align`: left, center, right,
-    /// justify, or null for cell-type alignment. Cells accept `fill`;
-    /// paragraphs outside a list `indent`, the left margin, up to `22in`.
-    /// Colors use `#rrggbb`; null clears highlight/fill and sets text colour
-    /// back to automatic.
+    /// Formats the selection in a `FormatStyle` of `page-api.d.ts`; false if
+    /// refused.
     format: function (style) {
       return delegate("format", style);
     },
@@ -1146,8 +1197,7 @@
       return delegate("shiftIndent", out === true);
     },
 
-    /// Flips `bold`, `italic`, `underline`, `strikethrough`, `superscript` or
-    /// `subscript` on the selection; a mixed selection turns on. On a
+    /// Flips a `ToggleProperty` on the selection; a mixed one turns on. On a
     /// collapsed caret at a word boundary the mark waits for the next typed
     /// text, and `onSelectionChange` shows it meanwhile.
     toggle: function (property) {
@@ -1384,7 +1434,13 @@
     /// version is what the library takes; a check page asserts it, because
     /// nothing else here would notice the two drifting apart.
     getOperations: function () {
-      return JSON.stringify({ version: 3, ops: operations() });
+      var ops = operations();
+      editors.forEach(function (editor) {
+        if (editor.pending !== undefined) {
+          ops = ops.concat(editor.pending());
+        }
+      });
+      return JSON.stringify({ version: 3, ops: ops });
     },
 
     /// False where no editor has an edit to take back.
