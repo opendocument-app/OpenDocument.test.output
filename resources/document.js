@@ -7,12 +7,13 @@
 
   var odr = (window.odr = window.odr || {});
 
-  // A view with no addressed paragraph or run is not this editor's: a sheet's
-  // editing is an overlay, and its cells state no id. A new document has one
-  // empty paragraph and no run.
+  // A view with no addressed page, paragraph or run is not this editor's: a
+  // sheet's editing is an overlay, and its cells state no id. A new document
+  // has one empty paragraph and no run, and a new drawing only its page.
   if (
     document.querySelector(
-      "x-p[data-odr-id], x-s[data-odr-id], template.odr-text-box-template"
+      ".odr-pages > [data-odr-page], x-p[data-odr-id], x-s[data-odr-id], " +
+        "template.odr-text-box-template"
     ) === null
   ) {
     return;
@@ -120,6 +121,22 @@
   /// What a paragraph shows that no edit names: its list or heading marker.
   var MARKER = "x-s.odr-list-marker,x-s.odr-heading-marker";
 
+  /// A line drawn over the text: it takes no room, and a caret passes it.
+  var LINE =
+    '.odr-stroke[style*="position:absolute"],' +
+    '.odr-stroke[style*="position: absolute"]';
+
+  /// Whether @p node holds nothing that takes room in its paragraph.
+  function takesNoRoom(node) {
+    return (
+      node.nodeType === 1 &&
+      (node.matches(LINE) ||
+        (node.nodeName === "X-S" &&
+          !node.hasAttribute("data-odr-id") &&
+          Array.prototype.every.call(node.childNodes, takesNoRoom)))
+    );
+  }
+
   /// The field @p node sits in, or null.
   function fieldOf(node) {
     if (node === null || node === undefined) {
@@ -203,7 +220,8 @@
     }
     // a picture is content the same way text is, as the renderer has it
     var holds =
-      paragraph.textContent !== "" || paragraph.firstElementChild !== null;
+      paragraph.textContent !== "" ||
+      !Array.prototype.every.call(paragraph.children, takesNoRoom);
     var blank = !holds || trailingBreakOf(paragraph) !== null;
     paragraph.appendChild(document.createElement(blank ? "br" : "wbr"));
   }
@@ -522,7 +540,7 @@
     return (
       paragraph !== null &&
       listOf(paragraph) !== null &&
-      paragraph.querySelector("[data-odr-id]:not(x-s)") === null &&
+      paragraph.querySelector("[data-odr-id]:not(x-s):not(.odr-stroke)") === null &&
       runsOf(paragraph).every(function (run) {
         return run.textContent === "";
       })
@@ -772,13 +790,23 @@
       var list = previous;
       if (styleNameOf(previous) !== definition.style) {
         list = newBox("odr-list", "list");
-        var own = Object.assign({}, definition);
-        own.counter = "new:" + ++newLists;
-        // a list made afresh has a style of its own, as the core writes it
-        if (own.style.indexOf(":") !== -1) {
-          own.style = own.counter;
+        // a redo makes the same list again, which the steps after it join
+        var own = definition.made;
+        if (own === undefined) {
+          own = Object.assign({}, definition);
+          own.counter = "new:" + ++newLists;
+          // a list made afresh has a style of its own, as the core writes it
+          if (own.style.indexOf(":") !== -1) {
+            own.style = own.counter;
+          }
+          if (definition.style.indexOf("default:") === 0) {
+            definition.made = own;
+          }
         }
         list.setAttribute("data-odr-list", JSON.stringify(own));
+        if (own.indent !== undefined) {
+          list.style.marginLeft = own.indent;
+        }
         place(list, paragraph.parentNode, paragraph);
         restart = definition.levels[0].start;
       }
@@ -849,11 +877,12 @@
     drop(next);
   }
 
-  /// Puts @p paragraph into @p list, `{type, level, style}` as the wire has
-  /// it, or out of its list where that is null; null where the core would
-  /// refuse.
+  /// Puts @p paragraph into @p list, `{type, level, style, indent}` as the wire
+  /// has it, or out of its list where that is null; null where the core would
+  /// refuse. A list made for it is moved in by `indent`.
   function setParagraphList(paragraph, list) {
     var definition = null;
+    var wire = null;
     if (list !== null) {
       definition = definitionFor(paragraph, list);
       if (
@@ -864,12 +893,21 @@
       ) {
         return null;
       }
-    }
-    var wire = null;
-    if (list !== null) {
       wire = { type: list.type, level: list.level };
       if (definition.style.indexOf(":") === -1) {
         wire.style = definition.style;
+      } else if (list.indent !== undefined) {
+        wire.indent = list.indent;
+      }
+      if (definition.style === "default:" + list.type) {
+        definition.indent = list.indent;
+      }
+    }
+    var from = listOf(paragraph);
+    if (from !== null && from.style === undefined) {
+      var indent = shiftOf(paragraph);
+      if (indent !== undefined) {
+        from.indent = indent;
       }
     }
     var log = [];
@@ -878,7 +916,7 @@
         {
           op: "setParagraphList",
           id: idOf(paragraph),
-          from: listOf(paragraph),
+          from: from,
           list: wire,
         },
       ],
@@ -899,6 +937,35 @@
         renumber();
       },
     };
+  }
+
+  /// What the levels of the list of the item @p paragraph are moved in by;
+  /// undefined where that is not known.
+  function shiftOf(paragraph) {
+    var definition = definitionOf(topListOf(paragraph));
+    return definition === null ? undefined : definition.indent;
+  }
+
+  /// Puts @p paragraph into @p list for a gesture. A new list stands where the
+  /// paragraph or the list it was in stood; in a text document the paragraph
+  /// loses its own indents, which would win over the level's.
+  function enterList(paragraph, list) {
+    var enters = !isItem(paragraph.parentElement);
+    var loses =
+      enters &&
+      offers("data-odr-formats", "indent") &&
+      paragraph.closest("[data-odr-page]") === null;
+    var into = Object.assign({}, list);
+    if (!enters) {
+      into.indent = shiftOf(paragraph);
+    } else if (loses && indentOf(paragraph) !== 0) {
+      into.indent = centimetres(indentOf(paragraph));
+    }
+    var step = setParagraphList(paragraph, into);
+    if (loses && step !== null) {
+      perform(setParagraphStyle(paragraph, { indent: null, firstLine: null }));
+    }
+    perform(step);
   }
 
   /// The paragraphs of the list @p paragraph is in, top to bottom: what a
@@ -1202,7 +1269,7 @@
   var continuations = new WeakSet();
 
   /// The op that takes @p op back, null for one that has none. See
-  /// `docs/design/document-editing.md`.
+  /// `docs/design/editing.md`.
   function invertOp(op) {
     switch (op.op) {
       case "setText":
@@ -1214,6 +1281,7 @@
       case "insertRun":
       case "insertLineBreak":
       case "insertImage":
+      case "insertStroke":
       case "insertAnnotation":
       case "insertTable":
       case "insertParagraph":
@@ -1338,6 +1406,12 @@
       case "deleteRows":
       case "deleteColumns":
         return remoteTableStep(op);
+      case "insertStroke":
+        return insertStroke(
+          op.page === undefined ? byId(op.paragraph) : pageById(op.page),
+          op,
+          op.id
+        );
       case "insertImage":
         if (op.page !== undefined) {
           return placeImage(pageById(op.page), op, op.id);
@@ -1679,8 +1753,8 @@
   /// Folds what a save need not carry: several edits to one run are one
   /// `setText` from the text it started at to the one it ends at, a run
   /// created and typed into is one insert, and two marks on one run, or two
-  /// alignments of one paragraph, are one where the later keys win. The
-  /// result is still invertible.
+  /// styles of one paragraph, are one where the later keys win. The result is
+  /// still invertible.
   function coalesce(ops) {
     var result = [];
     for (var i = 0; i < ops.length; ++i) {
@@ -2038,6 +2112,46 @@
       },
       revert: function () {
         page.removeChild(frame);
+      },
+    };
+  }
+
+  /// @p stroke, as `strokeFrame` takes it, on @p layer: a page, or a paragraph,
+  /// ahead of whose text it then stands as in the file.
+  function insertStroke(layer, stroke, given) {
+    var onPage = layer.hasAttribute("data-odr-page");
+    var id = given === undefined ? mint() : given;
+    var op = {
+      op: "insertStroke",
+      id: id,
+      points: stroke.points,
+      color: stroke.color,
+      width: stroke.width,
+    };
+    if (onPage) {
+      op.page = pageIdOf(layer);
+    } else {
+      op.paragraph = idOf(layer);
+    }
+    var frame = odr.editing.strokeFrame(stroke);
+    frame.setAttribute("data-odr-id", String(id));
+    return {
+      element: frame,
+      ops: [op],
+      apply: function () {
+        var next = onPage ? null : layer.firstChild;
+        // past the lines drawn before, to lie over them
+        while (
+          next !== null &&
+          next.nodeType === 1 &&
+          (next.matches(MARKER) || takesNoRoom(next))
+        ) {
+          next = next.nextSibling;
+        }
+        layer.insertBefore(frame, next);
+      },
+      revert: function () {
+        frame.remove();
       },
     };
   }
@@ -2703,16 +2817,43 @@
   }
 
   /// States @p style on @p paragraph as `translate_paragraph_style` writes
-  /// it; undo puts the attribute back as it was.
+  /// it, a null `indent` or `firstLine` taking its own away; undo puts the
+  /// attribute back as it was.
   function setParagraphStyle(paragraph, style) {
     var before = paragraph.getAttribute("style");
-    var from = { align: alignOf(paragraph) || "left" };
+    var from = {};
+    if (style.align !== undefined) {
+      from.align = alignOf(paragraph) || "left";
+    }
+    if (style.indent !== undefined) {
+      from.indent =
+        paragraph.style.marginLeft === ""
+          ? null
+          : centimetres(indentOf(paragraph));
+    }
+    if (style.firstLine !== undefined) {
+      from.firstLine =
+        paragraph.style.textIndent === ""
+          ? null
+          : centimetres(
+              pixels(window.getComputedStyle(paragraph).textIndent, 0)
+            );
+    }
     return {
       ops: [
         { op: "setParagraphStyle", id: idOf(paragraph), from: from, style: style },
       ],
       apply: function () {
-        paragraph.style.textAlign = style.align;
+        if (style.align !== undefined) {
+          paragraph.style.textAlign = style.align;
+        }
+        if (style.indent !== undefined) {
+          paragraph.style.marginLeft = style.indent === null ? "" : style.indent;
+        }
+        if (style.firstLine !== undefined) {
+          paragraph.style.textIndent =
+            style.firstLine === null ? "" : style.firstLine;
+        }
       },
       revert: function () {
         restoreStyle(paragraph, before);
@@ -2874,6 +3015,11 @@
       return rtl ? "left" : "right";
     }
     return alignments.indexOf(align) === -1 ? null : align;
+  }
+
+  /// The left margin @p paragraph shows, in pixels.
+  function indentOf(paragraph) {
+    return pixels(window.getComputedStyle(paragraph).marginLeft, 0);
   }
 
   /// Writes @p style into @p run's `style` attribute as `translate_text_style`
@@ -3041,6 +3187,14 @@
           if (alignments.indexOf(style.align) === -1) {
             return false;
           }
+        } else if (key === "indent") {
+          if (
+            !FIXED_LENGTH.test(style.indent) ||
+            !(pixels(style.indent, -1) >= 0) ||
+            pixels(style.indent, -1) > MAX_INDENT
+          ) {
+            return false;
+          }
         } else if (key === "list") {
           if ([null, "ordered", "unordered"].indexOf(style.list) === -1) {
             return false;
@@ -3078,7 +3232,14 @@
   }
 
   // the keys of `format` that a paragraph takes rather than its runs
-  var paragraphKeys = ["align", "list", "level", "listStart", "listLabel"];
+  var paragraphKeys = [
+    "align",
+    "indent",
+    "list",
+    "level",
+    "listStart",
+    "listLabel",
+  ];
 
   /// The run keys of @p style, or null where it has none.
   function textKeysOf(style) {
@@ -3395,9 +3556,20 @@
     var listed = style.list !== undefined || style.level !== undefined;
     var restarting = style.listStart !== undefined;
     var relabelling = style.listLabel !== undefined;
-    if (style.align !== undefined || listed || restarting || relabelling) {
+    var indents = style.indent !== undefined;
+    if (
+      style.align !== undefined ||
+      indents ||
+      listed ||
+      restarting ||
+      relabelling
+    ) {
       paragraphs = paragraphsAt(at);
-      if (paragraphs === null) {
+      // a list's level indents its items
+      if (
+        paragraphs === null ||
+        (indents && (listed || paragraphs.some(listOf)))
+      ) {
         refuse(null, "range", at);
         return false;
       }
@@ -3430,13 +3602,26 @@
       return false;
     }
     var align = function () {
-      for (var i = 0; i < paragraphs.length && style.align !== undefined; ++i) {
-        perform(setParagraphStyle(paragraphs[i], { align: style.align }));
+      var own = {};
+      if (style.align !== undefined) {
+        own.align = style.align;
+      }
+      if (indents) {
+        own.indent = style.indent;
+      }
+      if (Object.keys(own).length > 0) {
+        paragraphs.forEach(function (paragraph) {
+          perform(setParagraphStyle(paragraph, own));
+        });
       }
       targets.forEach(function (target) {
         var list = listFor(target, style);
         if (list !== undefined) {
-          perform(setParagraphList(target, list));
+          if (list === null) {
+            perform(setParagraphList(target, null));
+          } else {
+            enterList(target, list);
+          }
         }
       });
       // where it restarts follows from the list the paragraph is now in
@@ -3509,6 +3694,15 @@
         summary.align = align;
       }
       var lists = paragraphs.map(listOf);
+      var indents = paragraphs.map(indentOf).map(centimetres);
+      if (
+        !lists.some(Boolean) &&
+        indents.every(function (indent) {
+          return indent === indents[0];
+        })
+      ) {
+        summary.indent = indents[0];
+      }
       var same = function (key) {
         return lists.every(function (list) {
           return (list && list[key]) === (lists[0] && lists[0][key]);
@@ -3540,6 +3734,58 @@
       }
     }
     return pendingApplies(at) ? merged(summary, pending) : summary;
+  }
+
+  // half an inch, as Word's buttons
+  var INDENT_STEP = 48;
+  // 22in, the most Word takes
+  var MAX_INDENT = 2112;
+
+  /// Moves the paragraphs the selection reaches a step in, or out where
+  /// @p out: a list by a level, any other by `INDENT_STEP`.
+  function shiftIndent(out) {
+    finishComposition();
+    return withView(function () {
+      recordWritten();
+      var at = rangeOf({});
+      if (!odr.editing.isEnabled()) {
+        refuse(null, "readOnly", at);
+        return false;
+      }
+      var paragraphs = at === null ? null : paragraphsAt(at);
+      if (paragraphs === null) {
+        refuse(null, "range", at);
+        return false;
+      }
+      if (outOfScope(at)) {
+        refuse(null, "outOfScope", at);
+        return false;
+      }
+      var listed = listOf(paragraphs[0]) !== null;
+      if (!offers("data-odr-formats", listed ? "level" : "indent")) {
+        refuse(null, "unsupportedEdit", at);
+        return false;
+      }
+      if (listed) {
+        var shifted = shiftLevels(paragraphs, out ? -1 : 1, at);
+        reportSelection(shifted);
+        return shifted;
+      }
+      gesture += 1;
+      paragraphs.forEach(function (paragraph) {
+        var indent = indentOf(paragraph);
+        var next = out
+          ? Math.max(indent - INDENT_STEP, 0)
+          : Math.min(indent + INDENT_STEP, MAX_INDENT);
+        // one past the bound already stays
+        var moves = out ? next < indent : next > indent;
+        if (moves && listOf(paragraph) === null) {
+          perform(setParagraphStyle(paragraph, { indent: centimetres(next) }));
+        }
+      });
+      reportSelection(true);
+      return true;
+    });
   }
 
   /// Flips @p property at @p at; a mixed selection turns on, as Word does.
@@ -3897,7 +4143,7 @@
   }
 
   // Tab and Shift+Tab move list items a level, and else from cell to cell;
-  // outside both Tab is the browser's
+  // outside both Tab types a tab, as it does in Word
   document.addEventListener("keydown", function (event) {
     if (
       event.key !== "Tab" ||
@@ -3911,14 +4157,24 @@
     }
     var at = rangeOf({});
     var paragraphs = at === null ? null : paragraphsAt(at);
-    var list = paragraphs === null ? null : listOf(paragraphs[0]);
-    var cell = paragraphs === null ? null : paragraphs[0].closest("td");
-    if (list === null && cell === null) {
+    // a control the host put on the page keeps its Tab
+    var target = event.target;
+    if (
+      paragraphs === null ||
+      (target instanceof Element &&
+        target !== document.body &&
+        !target.isContentEditable)
+    ) {
       return;
     }
+    var list = listOf(paragraphs[0]);
+    var cell = paragraphs[0].closest("td");
     event.preventDefault();
-    if (list === null) {
+    if (list === null && cell !== null) {
       moveToCell(cell, event.shiftKey);
+      return;
+    }
+    if (list === null && event.shiftKey) {
       return;
     }
     if (outOfScope(at)) {
@@ -3928,7 +4184,16 @@
     finishComposition();
     withView(function () {
       recordWritten();
-      return shiftLevels(paragraphs, event.shiftKey ? -1 : 1, at);
+      if (list !== null) {
+        return shiftLevels(paragraphs, event.shiftKey ? -1 : 1, at);
+      }
+      gesture += 1;
+      var caret = typeOver(at, "\t", at);
+      if (caret === null) {
+        refuse(null, "range", at);
+        return;
+      }
+      restore(caret);
     });
   });
 
@@ -4256,13 +4521,13 @@
   }
 
   /// Whether @p range holds what a caret does not pass silently: text, a
-  /// field, something addressed such as a picture, or a line break. A marker
-  /// and the line box a paragraph ends with do not count.
+  /// field, something addressed such as a picture, or a line break. A marker,
+  /// a line over the text and the line box a paragraph ends with do not count.
   function holdsContent(range) {
-    var fragment = contentsOf(range, MARKER);
+    var fragment = contentsOf(range, MARKER + "," + LINE);
     if (
       /\S/.test(fragment.textContent) ||
-      fragment.querySelector(FIELD + ",[data-odr-id]") !== null
+      fragment.querySelector(FIELD + ",[data-odr-id]:not(x-s:empty)") !== null
     ) {
       return true;
     }
@@ -5524,22 +5789,28 @@
       return;
     }
 
-    var typed = text(event);
-    var caret = replaceRange(covering, typed);
+    var caret = typeOver(covering, text(event), at);
     if (caret === null) {
       refuse(event, "range", at);
       return;
     }
-    if (typed !== "" && pendingApplies(at)) {
-      // the gate may have narrowed since the mark was set
-      if (odr.editing.scope() === "paragraph") {
-        dropPending();
-      } else {
-        caret = applyPending(caret, typed);
-      }
-    }
     event.preventDefault();
     restore((type === "insertText" && listShortcut(caret)) || caret);
+  }
+
+  /// Writes @p typed over @p covering, in the style marked at @p at for the
+  /// next character; the caret after it, null where the range refuses it.
+  function typeOver(covering, typed, at) {
+    var caret = replaceRange(covering, typed);
+    if (caret === null || typed === "" || !pendingApplies(at)) {
+      return caret;
+    }
+    // the gate may have narrowed since the mark was set
+    if (odr.editing.scope() === "paragraph") {
+      dropPending();
+      return caret;
+    }
+    return applyPending(caret, typed);
   }
 
   // a marker that a space typed after it, at a paragraph's start, makes a list
@@ -5610,12 +5881,47 @@
   // A new slide or text box clones a template, the renderer's output for what
   // an insert copies (`structure-editing.md` section 6).
 
-  var FIXED_LENGTH = /^-?(\d+\.?\d*|\.\d+)(cm|mm|in|pt|pc|px)$/;
+  var FIXED_LENGTH = /^-?(\d+(\.\d+)?|\.\d+)(cm|mm|in|pt|pc|px)$/;
 
   function pages() {
     return Array.prototype.slice.call(
       document.querySelectorAll(".odr-pages > [data-odr-page]")
     );
+  }
+
+  /// What holds the text of a text document, or null.
+  function textRoot() {
+    return document.querySelector("[data-odr-pagination]");
+  }
+
+  /// The paragraph shown in @p text a line drawn from @p event on hangs on:
+  /// the nearest one, not of a comment or a text box, nor one that goes on from
+  /// the page before: a line is placed from where its paragraph starts.
+  function nearestParagraph(text, event) {
+    var view = viewAdapter();
+    var nearest = null;
+    var least = Infinity;
+    text.querySelectorAll(
+      view ? "x-p[data-odr-source-id]" : "x-p[data-odr-id]"
+    ).forEach(function (paragraph) {
+      var box = paragraph.getBoundingClientRect();
+      if (
+        box.height === 0 ||
+        paragraph.closest("aside,.odr-text-frame") !== null ||
+        (view && view.mapping(paragraph).start > 0)
+      ) {
+        return;
+      }
+      var away = Math.hypot(
+        Math.max(box.left - event.clientX, 0, event.clientX - box.right),
+        Math.max(box.top - event.clientY, 0, event.clientY - box.bottom)
+      );
+      if (away < least) {
+        nearest = paragraph;
+        least = away;
+      }
+    });
+    return nearest;
   }
 
   function slideTemplates() {
@@ -6485,9 +6791,9 @@
       : { ranges: [{ anchor: anchor, focus: focus }] };
   }
 
-  /// The local selection as `docs/design/presence.md` decision 2 addresses
-  /// it, with the slide it is on; null where it is in neither text nor a
-  /// slide.
+  /// The local selection as `collaborative-editing.md` presence item 2
+  /// addresses it, with the slide it is on; null where it is in neither text
+  /// nor a slide.
   function presence() {
     var selection = window.getSelection();
     if (selection === null || selection.anchorNode === null) {
@@ -6669,7 +6975,66 @@
         return offers("data-odr-formats", key);
       });
     },
+    shiftIndent: shiftIndent,
+    strokes: {
+      offered: function () {
+        return (
+          odr.editing.scope() !== "paragraph" &&
+          offers("data-odr-inserts", "stroke") &&
+          (pages().length > 0 || textRoot() !== null)
+        );
+      },
+      ready: function (detail) {
+        if (!structureAllowed(detail, "stroke")) {
+          return false;
+        }
+        if (pages().length === 0 && textRoot() === null) {
+          odr.editing.refuse("unsupportedEdit", detail);
+          return false;
+        }
+        finishComposition();
+        return true;
+      },
+      layerAt: function (event) {
+        var text = textRoot();
+        if (text !== null) {
+          var shown = viewAdapter()
+            ? event.target.closest(".odr-pagination-page")
+            : text;
+          return shown === null || !text.contains(event.target)
+            ? null
+            : odr.editing.getTool() === "eraser"
+              ? shown
+              : nearestParagraph(shown, event);
+        }
+        var page = event.target.closest("[data-odr-page]");
+        return pages().indexOf(page) === -1 ? null : page;
+      },
+      insert: function (layer, stroke) {
+        var model = modelOf(layer);
+        // another participant may have taken it meanwhile
+        if (model === null || !model.isConnected) {
+          return;
+        }
+        gesture += 1;
+        perform(insertStroke(model, stroke));
+      },
+      erase: function (frames) {
+        gesture += 1;
+        // one after the other, or an undo would put one ahead of a neighbour
+        // still gone; the view may show others after the first
+        frames.map(modelOf).forEach(function (frame) {
+          perform(removeElement(frame));
+        });
+      },
+    },
     supports: function (gesture) {
+      if (gesture === "shiftIndent") {
+        return (
+          offers("data-odr-formats", "indent") ||
+          offers("data-odr-formats", "level")
+        );
+      }
       var needs = {
         insertTextBox: "template.odr-text-box-template",
         insertSlide: "template.odr-slide-template",

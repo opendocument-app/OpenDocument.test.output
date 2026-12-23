@@ -8,12 +8,17 @@
   var tool = null;
   var color = [1, 0.9, 0.2];
   var width = 2;
+  // never changed in place, since `past` and `undone` hold earlier ones
   var pending = [];
+  // what `pending` was before each change, newest last
+  var past = [];
   // what `undo` took, newest last; any other change drops it
   var undone = [];
   var nextId = 1;
   // what `setStamp` holds: strokes moved to the origin, and their extent
   var stamp = null;
+  // the id of the placed stamp that shows its handles, null for none
+  var selected = null;
 
   function copyArrays(value) {
     return Array.isArray(value) ? value.map(copyArrays) : value;
@@ -35,12 +40,14 @@
     inkPointerTypes: null,
     touchAction: "none",
     overscrollBehavior: "contain",
+    /// How wide the eraser reaches, in points.
+    eraserWidth: 12,
     /// The width in points a stamp takes where a tap places it.
     stampWidth: 144,
   };
 
-  /// Raised as the pending count changes, as `{count, canRedo}`; a stroke
-  /// counts once it ends.
+  /// Raised as what is pending changes, as `{count, canUndo, canRedo}`; a
+  /// gesture counts once it ends.
   odr.onAnnotationChange = function () {};
   // `{reason, page}`: `lastPage` where `removePage` would leave no page of the
   // document's own, `partialDocument` where a page call would arrange a document
@@ -52,32 +59,40 @@
   /// Raised as another tool is armed, or none: `{tool}`, as `getTool` answers.
   odr.onAnnotationToolChange = function () {};
 
-  var reported = 0;
+  var reported = pending;
 
   function changed() {
-    if (pending.length === reported) {
+    if (pending === reported) {
       return;
     }
-    reported = pending.length;
+    reported = pending;
     if (typeof odr.onAnnotationChange === "function") {
       odr.onAnnotationChange({
         count: pending.length,
+        canUndo: past.length > 0,
         canRedo: undone.length > 0,
       });
     }
   }
 
-  function add(annotation) {
-    pending.push(annotation);
+  /// Makes @p next what is pending, as one step of the history.
+  function commit(next) {
+    past.push(pending);
+    pending = next;
     undone = [];
   }
 
-  function reduceTo(annotations) {
-    if (annotations.length === pending.length) {
+  function add(annotation) {
+    commit(pending.concat([annotation]));
+  }
+
+  /// Steps through the history, but not under a gesture that is adding to it.
+  function step(from, to) {
+    if (from.length === 0 || livePointer() !== null) {
       return;
     }
-    pending = annotations;
-    undone = [];
+    to.push(pending);
+    pending = from.pop();
     redraw();
     changed();
   }
@@ -197,6 +212,21 @@
       .join(" ");
   }
 
+  /// `[left, top, right, bottom]` of @p strokes. A signature runs to many
+  /// thousand points, too many to spread.
+  function extentOf(strokes) {
+    var box = [Infinity, Infinity, -Infinity, -Infinity];
+    strokes.forEach(function (s) {
+      for (var i = 0; i < s.length; i += 2) {
+        box[0] = Math.min(box[0], s[i]);
+        box[1] = Math.min(box[1], s[i + 1]);
+        box[2] = Math.max(box[2], s[i]);
+        box[3] = Math.max(box[3], s[i + 1]);
+      }
+    });
+    return box;
+  }
+
   function draw(annotation) {
     var page = pageOf(annotation.page);
     if (!page) {
@@ -258,8 +288,63 @@
     return "M " + x + " " + y + " h " + w + " v " + h + " h " + -w + " Z";
   }
 
+  /// The marks the file has on @p page that no pending entry erases, each as a
+  /// pending one with `saved`, its object.
+  function savedMarks(page) {
+    var index = +page.getAttribute("data-odr-page");
+    return Array.prototype.map
+      .call(page.querySelectorAll("[data-odr-mark]"), function (node) {
+        var mark = JSON.parse(node.getAttribute("data-odr-mark"));
+        mark.page = index;
+        mark.saved = node.getAttribute("data-odr-saved");
+        mark.id = index + ":" + mark.saved;
+        return mark;
+      })
+      .filter(function (mark) {
+        return !isErased(mark.page, mark.saved);
+      });
+  }
+
+  function isErased(page, saved) {
+    return pending.some(function (a) {
+      return a.type === "erase" && a.page === page && a.saved === saved;
+    });
+  }
+
+  /// The entry of `pending` that takes a saved @p mark off the file.
+  function erasure(mark) {
+    return {
+      id: nextId++,
+      type: "erase",
+      page: mark.page,
+      saved: mark.saved,
+    };
+  }
+
+  function showSaved() {
+    // a page that cannot be placed on has no index
+    var nodes = document.querySelectorAll("[data-odr-page] [data-odr-mark]");
+    nodes.forEach(function (node) {
+      var page = node.closest("[data-odr-page]");
+      var gone = isErased(
+        +page.getAttribute("data-odr-page"),
+        node.getAttribute("data-odr-saved"),
+      );
+      node.style.display = gone ? "none" : "";
+    });
+  }
+
+  /// Hides the file's own drawing of @p mark for one that can follow a drag.
+  function drawInPlace(mark) {
+    adjusting.page.querySelector(
+      '[data-odr-saved="' + mark.saved + '"]',
+    ).style.display = "none";
+    return draw(mark);
+  }
+
   function redraw() {
     layOut();
+    showSaved();
     pages().forEach(function (page) {
       frameOf(page)
         .querySelectorAll(":scope > svg.an")
@@ -268,11 +353,25 @@
         });
     });
     pending.filter(isMark).forEach(draw);
+    if (placing) {
+      draw(placing.annotation);
+    }
+    if (adjusting && adjusting.strokes !== null && adjusting.mark.saved) {
+      drawInPlace(adjusting.mark);
+    }
     // a rebuild throws away the node a live stroke draws into
-    var live = stroke || (placing && placing.annotation);
-    strokeNode = live
-      ? document.querySelector('[data-odr-annotation="' + live.id + '"]')
-      : null;
+    var live =
+      stroke ||
+      (placing && placing.annotation) ||
+      (adjusting && adjusting.mark);
+    strokeNode = live ? nodeOf(live) : null;
+    drawHandles();
+  }
+
+  function nodeOf(annotation) {
+    return document.querySelector(
+      '[data-odr-annotation="' + annotation.id + '"]',
+    );
   }
 
   function pushBox(byPage, left, top, right, bottom) {
@@ -475,7 +574,7 @@
   /// One annotation per page the selection covers. `keep` holds the selection,
   /// which the automatic path cannot: the next `selectionchange` re-marks it.
   function markSelection(type, rgb, keep) {
-    if (!type || type === "ink" || type === "stamp") {
+    if (!type || takesPointer(type)) {
       return false;
     }
     var byPage = selectionBoxes();
@@ -500,13 +599,21 @@
     return added;
   }
 
+  /// Whether @p type works under the pointer rather than on a selection.
+  function takesPointer(type) {
+    return type === "ink" || type === "stamp" || type === "eraser";
+  }
+
   function arm(value) {
     if (value === "stamp" && !stamp) {
       throw new Error("odr.annotation: no stamp is set");
     }
     var before = tool;
     tool = value || null;
-    var drawing = tool === "ink" || tool === "stamp";
+    if (tool !== null) {
+      select(null);
+    }
+    var drawing = takesPointer(tool);
     pages().forEach(function (page) {
       page.classList.toggle("an-draw", drawing);
     });
@@ -546,11 +653,23 @@
   var strokeFrame = 0;
   var pointerDown = false;
   var settle = null;
-  // a stamp being placed: `{annotation, page, from, pointer, redo}`
+  // a stamp being placed: `{annotation, page, from, pointer}`; it is pending
+  // once the gesture ends
   var placing = null;
 
+  // the eraser going over a page: `{page, pointer, at, saved, erased}`,
+  // `saved` the file's marks it has not taken
+  var erasing = null;
+
+  // the selected stamp under a drag: `{mark, strokes, page, pointer, corner,
+  // from}`, `strokes` where the drag has them, null before it moves
+  var adjusting = null;
+  // where a pointer went down with no tool armed: `{pointer, x, y}`
+  var tap = null;
+
   function livePointer() {
-    return stroke ? strokePointer : placing ? placing.pointer : null;
+    var gesture = placing || erasing || adjusting;
+    return stroke ? strokePointer : gesture ? gesture.pointer : null;
   }
 
   /// One dom write per frame; a pen reports faster than the page paints.
@@ -574,8 +693,7 @@
     if (
       !options.markOnSelection ||
       !tool ||
-      tool === "ink" ||
-      tool === "stamp" ||
+      takesPointer(tool) ||
       pointerDown
     ) {
       return;
@@ -611,6 +729,13 @@
     if (livePointer() !== null && event.pointerId !== livePointer()) {
       return;
     }
+    if (event.button === 0 && startAdjusting(event)) {
+      return;
+    }
+    tap =
+      tool === null && event.button === 0
+        ? { pointer: event.pointerId, x: event.clientX, y: event.clientY }
+        : null;
     pointerDown = true;
     // a new gesture supersedes a mark the previous one had queued
     window.clearTimeout(settle);
@@ -622,7 +747,11 @@
       startStamp(event);
       return;
     }
-    if (tool !== "ink" || event.button !== 0 || !inkTakes(event)) {
+    if (
+      (tool !== "ink" && tool !== "eraser") ||
+      event.button !== 0 ||
+      !inkTakes(event)
+    ) {
       return;
     }
     var scale = layoutScale(document.querySelector("[data-odr-page]"));
@@ -634,6 +763,18 @@
     }
     event.preventDefault();
     var p = toBox(page, x, y);
+    if (tool === "eraser") {
+      erasing = {
+        page: page,
+        pointer: event.pointerId,
+        at: p,
+        saved: savedMarks(page),
+        erased: false,
+      };
+      eraseTo(p);
+      page.setPointerCapture(event.pointerId);
+      return;
+    }
     stroke = {
       id: nextId++,
       page: +page.getAttribute("data-odr-page"),
@@ -652,6 +793,17 @@
   function onPointerMove(event) {
     if (placing && event.pointerId === placing.pointer) {
       moveStamp(event);
+      return;
+    }
+    if (adjusting && event.pointerId === adjusting.pointer) {
+      adjust(event);
+      return;
+    }
+    if (erasing && event.pointerId === erasing.pointer) {
+      var scaled = layoutScale(erasing.page);
+      eraseTo(
+        toBox(erasing.page, event.clientX * scaled, event.clientY * scaled),
+      );
       return;
     }
     if (!stroke || event.pointerId !== strokePointer) {
@@ -696,12 +848,27 @@
     if (livePointer() !== null && event.pointerId !== livePointer()) {
       return;
     }
+    if (adjusting) {
+      endAdjusting(event);
+      return;
+    }
+    if (tap && event.type === "pointerup" && event.pointerId === tap.pointer) {
+      selectAt(event);
+    }
     pointerDown = false;
     dragging = false;
     updateSelecting();
     scheduleMark();
     if (placing) {
       endStamp(event);
+      return;
+    }
+    if (erasing) {
+      if (event.type === "pointerup") {
+        onPointerMove(event);
+      }
+      erasing = null;
+      changed();
       return;
     }
     if (!stroke) {
@@ -721,6 +888,100 @@
     strokeNode = null;
     strokePointer = null;
     changed();
+  }
+
+  /// How far @p p is from the segment @p a to @p b.
+  function pointDistance(p, a, b) {
+    var dx = b[0] - a[0];
+    var dy = b[1] - a[1];
+    var length = dx * dx + dy * dy;
+    var t = length
+      ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length
+      : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(a[0] + t * dx - p[0], a[1] + t * dy - p[1]);
+  }
+
+  /// Which side of the line @p a to @p b the point @p p is on, by its sign.
+  function side(a, b, p) {
+    return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+  }
+
+  function segmentDistance(a, b, c, d) {
+    if (
+      side(a, b, c) * side(a, b, d) < 0 &&
+      side(c, d, a) * side(c, d, b) < 0
+    ) {
+      return 0;
+    }
+    return Math.min(
+      pointDistance(a, c, d),
+      pointDistance(b, c, d),
+      pointDistance(c, a, b),
+      pointDistance(d, a, b),
+    );
+  }
+
+  /// Whether the eraser touches @p mark on its way from @p a to @p b.
+  function touches(mark, a, b) {
+    var reach = options.eraserWidth / 2;
+    if (mark.type === "ink") {
+      reach += mark.width / 2;
+      return mark.strokes.some(function (s) {
+        for (var i = 0; i < s.length; i += 2) {
+          // a stroke of one point is a dot
+          var j = Math.min(i + 2, s.length - 2);
+          if (
+            segmentDistance(a, b, [s[i], s[i + 1]], [s[j], s[j + 1]]) <= reach
+          ) {
+            return true;
+          }
+        }
+        return false;
+      });
+    }
+    return mark.boxes.some(function (box) {
+      var corners = [
+        [box[0], box[1]],
+        [box[2], box[1]],
+        [box[2], box[3]],
+        [box[0], box[3]],
+      ];
+      return (
+        (a[0] >= box[0] && a[0] <= box[2] && a[1] >= box[1] && a[1] <= box[3]) ||
+        corners.some(function (corner, i) {
+          return segmentDistance(a, b, corner, corners[(i + 1) % 4]) <= reach;
+        })
+      );
+    });
+  }
+
+  /// Takes every mark between the eraser's last point and @p to, whole, the
+  /// file's too; a gesture is one step of the history however many it takes.
+  function eraseTo(to) {
+    var from = erasing.at;
+    var index = +erasing.page.getAttribute("data-odr-page");
+    erasing.at = to;
+    var left = pending.filter(function (a) {
+      return !isMark(a) || a.page !== index || !touches(a, from, to);
+    });
+    var taken = erasing.saved.filter(function (a) {
+      return touches(a, from, to);
+    });
+    if (left.length === pending.length && taken.length === 0) {
+      return;
+    }
+    erasing.saved = erasing.saved.filter(function (a) {
+      return taken.indexOf(a) === -1;
+    });
+    left = left.concat(taken.map(erasure));
+    if (erasing.erased) {
+      pending = left;
+    } else {
+      commit(left);
+      erasing.erased = true;
+    }
+    redraw();
   }
 
   /// The stamp's strokes in page-box points, upright on the page as shown: a
@@ -770,23 +1031,25 @@
       return;
     }
     event.preventDefault();
+    if (placing) {
+      // its pointerup was lost
+      add(placing.annotation);
+    }
     var from = toShown(page, event.clientX * scale, event.clientY * scale);
     var annotation = {
       id: nextId++,
       page: +page.getAttribute("data-odr-page"),
       type: "ink",
+      stamp: true,
       strokes: stampStrokes(page, from, from),
       color: color.slice(),
       width: width,
     };
-    var redo = undone;
-    add(annotation);
     placing = {
       annotation: annotation,
       page: page,
       from: from,
       pointer: event.pointerId,
-      redo: redo,
     };
     strokeNode = draw(annotation);
     page.setPointerCapture(event.pointerId);
@@ -808,7 +1071,6 @@
   /// a placed stamp disarms the tool.
   function endStamp(event) {
     var annotation = placing.annotation;
-    var redo = placing.redo;
     if (event.type === "pointerup") {
       moveStamp(event);
       flushStroke();
@@ -816,27 +1078,217 @@
     placing = null;
     strokeNode = null;
     if (event.type !== "pointerup") {
-      pending = pending.filter(function (a) {
-        return a !== annotation;
-      });
-      undone = redo;
       redraw();
       return;
     }
+    add(annotation);
+    // first, since a host may arm another tool as it hears of this one going
+    select(annotation.id);
     arm(null);
+    changed();
+  }
+
+  // --- the handles of a placed stamp -----------------------------------------
+
+  var grips = null;
+
+  function selectedMark() {
+    var marks = pending;
+    if (typeof selected === "string") {
+      var page = pageOf(+selected.split(":")[0]);
+      marks = page ? savedMarks(page) : [];
+    }
+    return (
+      marks.filter(function (a) {
+        return a.id === selected;
+      })[0] || null
+    );
+  }
+
+  function select(id) {
+    selected = id;
+    drawHandles();
+  }
+
+  function drawHandles() {
+    if (grips) {
+      grips.remove();
+      grips = null;
+    }
+    var mark = selectedMark();
+    var page = mark && pageOf(mark.page);
+    if (!page) {
+      return;
+    }
+    grips = document.createElement("div");
+    grips.className = "an-handles";
+    ["nw", "ne", "se", "sw"].forEach(function (corner) {
+      var handle = document.createElement("div");
+      handle.setAttribute("data-odr-corner", corner);
+      grips.appendChild(handle);
+    });
+    placeHandles(mark.strokes);
+    frameOf(page).appendChild(grips);
+  }
+
+  function placeHandles(strokes) {
+    var box = extentOf(strokes);
+    grips.style.left = box[0] + "pt";
+    grips.style.top = box[1] + "pt";
+    grips.style.width = box[2] - box[0] + "pt";
+    grips.style.height = box[3] - box[1] + "pt";
+  }
+
+  /// Selects the topmost stamp a tap is on, or none.
+  function selectAt(event) {
+    if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 5) {
+      return;
+    }
+    var scale = layoutScale(document.querySelector("[data-odr-page]"));
+    var page = pageAt(event.clientX * scale, event.clientY * scale);
+    var p = page && toBox(page, event.clientX * scale, event.clientY * scale);
+    var marks = page ? savedMarks(page).concat(pending) : [];
+    var hit = marks.filter(function (a) {
+      if (!a.stamp || a.page !== +page.getAttribute("data-odr-page")) {
+        return false;
+      }
+      var box = extentOf(a.strokes);
+      // a line has no height of its own to hit
+      return (
+        p[0] >= box[0] - 6 &&
+        p[0] <= box[2] + 6 &&
+        p[1] >= box[1] - 6 &&
+        p[1] <= box[3] + 6
+      );
+    });
+    select(hit.length > 0 ? hit[hit.length - 1].id : null);
+  }
+
+  /// Takes hold of the selected stamp where @p event is on its grips.
+  function startAdjusting(event) {
+    if (!grips || !grips.contains(event.target)) {
+      return false;
+    }
+    var mark = selectedMark();
+    var page = pageOf(mark.page);
+    var scale = layoutScale(page);
+    event.preventDefault();
+    adjusting = {
+      mark: mark,
+      strokes: null,
+      page: page,
+      pointer: event.pointerId,
+      corner: event.target.getAttribute("data-odr-corner"),
+      from: toBox(page, event.clientX * scale, event.clientY * scale),
+    };
+    strokeNode = nodeOf(mark);
+    page.setPointerCapture(event.pointerId);
+    return true;
+  }
+
+  /// Moves the stamp with the pointer, or sizes it from the corner opposite
+  /// the one held, in proportion. The page holds it whole either way.
+  function adjust(event) {
+    var scale = layoutScale(adjusting.page);
+    var p = toBox(
+      adjusting.page,
+      event.clientX * scale,
+      event.clientY * scale,
+    );
+    var frame = frameOf(adjusting.page);
+    var size = [frame.offsetWidth * 0.75, frame.offsetHeight * 0.75];
+    var box = extentOf(adjusting.mark.strokes);
+    var by = [p[0] - adjusting.from[0], p[1] - adjusting.from[1]];
+    if (adjusting.strokes === null && by[0] === 0 && by[1] === 0) {
+      return;
+    }
+    // each coordinate `v` goes to `origin + (v - origin) * factor + shift`
+    var origin = [0, 0];
+    var shift = [0, 0];
+    var factor = 1;
+    if (adjusting.corner === null) {
+      shift = by.map(function (d, i) {
+        return Math.max(-box[i], Math.min(d, size[i] - box[i + 2]));
+      });
+    } else {
+      var right = adjusting.corner.indexOf("e") !== -1;
+      var bottom = adjusting.corner.indexOf("s") !== -1;
+      origin = [right ? box[0] : box[2], bottom ? box[1] : box[3]];
+      var side = [
+        (right ? box[2] : box[0]) - origin[0],
+        (bottom ? box[3] : box[1]) - origin[1],
+      ];
+      var length = side[0] * side[0] + side[1] * side[1];
+      if (length === 0) {
+        return;
+      }
+      factor = 1 + (by[0] * side[0] + by[1] * side[1]) / length;
+      factor = Math.max(factor, 12 / Math.sqrt(length));
+      side.forEach(function (d, i) {
+        if (d !== 0) {
+          factor = Math.min(
+            factor,
+            (d > 0 ? size[i] - origin[i] : -origin[i]) / d,
+          );
+        }
+      });
+    }
+    if (adjusting.strokes === null && adjusting.mark.saved) {
+      strokeNode = drawInPlace(adjusting.mark);
+    }
+    adjusting.strokes = adjusting.mark.strokes.map(function (s) {
+      return s.map(function (v, i) {
+        return (
+          origin[i % 2] + (v - origin[i % 2]) * factor + shift[i % 2]
+        );
+      });
+    });
+    strokeData = inkPath(adjusting.strokes);
+    scheduleFlush();
+    if (grips) {
+      placeHandles(adjusting.strokes);
+    }
+  }
+
+  /// One drag is one step of the history; a cancelled one is none.
+  function endAdjusting(event) {
+    if (event.type === "pointerup") {
+      adjust(event);
+    }
+    var mark = adjusting.mark;
+    var strokes = adjusting.strokes;
+    adjusting = null;
+    strokeNode = null;
+    if (event.type === "pointerup" && strokes !== null) {
+      var moved = Object.assign({}, mark, { strokes: strokes });
+      if (mark.saved) {
+        delete moved.saved;
+        moved.id = nextId++;
+        commit(pending.concat([erasure(mark), moved]));
+        selected = moved.id;
+      } else if (pending.indexOf(mark) !== -1) {
+        commit(
+          pending.map(function (a) {
+            return a === mark ? moved : a;
+          }),
+        );
+      }
+    }
+    redraw();
     changed();
   }
 
   // --- the pages: removed, moved, turned and added ---------------------------
 
-  /// What `pending` holds besides marks: `{id, type: "page", op, index, to,
-  /// degrees}`, an op on the arrangement as the ones before it left it.
+  /// What `pending` holds besides marks: `erasure`s, and `{id, type: "page",
+  /// op, index, to, degrees}`, an op on the arrangement as the ones before it
+  /// left it.
   function isMark(entry) {
-    return entry.type !== "page";
+    return entry.type !== "erase" && !isPageOp(entry);
   }
 
   function isPageOp(entry) {
-    return !isMark(entry);
+    return entry.type === "page";
   }
 
   // the pages as rendered, `[{page, element}]`, read before any is moved
@@ -1122,8 +1574,9 @@
   applyOptions();
 
   odr.annotation = {
-    /// null, "highlight", "underline", "strikeOut", "squiggly", "ink" or
-    /// "stamp", which needs a stamp set.
+    /// null, "highlight", "underline", "strikeOut", "squiggly", "ink",
+    /// "stamp", which needs a stamp set, or "eraser", which takes each mark it
+    /// touches whole.
     setTool: arm,
     getTool: function () {
       return tool;
@@ -1160,7 +1613,9 @@
     /// What the "stamp" tool places, such as a signature the host keeps:
     /// `{strokes: [[x0, y0, x1, y1, ...], ...]}`, y-down, in any unit, since
     /// only its proportions count. A tap places it, or a drag sizes it; it is
-    /// written as ink in the pen's colour and width. Null disarms it.
+    /// written as ink in the pen's colour and width. It can be dragged and
+    /// sized by the handles it shows, which a tap on it brings back, in a
+    /// file opened later too. Null disarms it.
     setStamp: function (value) {
       if (value === null || value === undefined) {
         stamp = null;
@@ -1186,16 +1641,7 @@
       if (!valid) {
         throw new Error("odr.annotation: a stamp is strokes of x, y pairs");
       }
-      // a signature runs to many thousand points, too many to spread
-      var box = [Infinity, Infinity, -Infinity, -Infinity];
-      strokes.forEach(function (s) {
-        for (var i = 0; i < s.length; i += 2) {
-          box[0] = Math.min(box[0], s[i]);
-          box[1] = Math.min(box[1], s[i + 1]);
-          box[2] = Math.max(box[2], s[i]);
-          box[3] = Math.max(box[3], s[i + 1]);
-        }
-      });
+      var box = extentOf(strokes);
       stamp = {
         strokes: strokes.map(function (s) {
           return s.map(function (v, i) {
@@ -1232,29 +1678,36 @@
       return pending.filter(isMark).map(snapshot);
     },
     remove: function (id) {
-      reduceTo(
-        pending.filter(function (a) {
-          return a.id !== id;
-        }),
-      );
-    },
-    undo: function () {
-      if (pending.length > 0) {
-        undone.push(pending.pop());
+      var left = pending.filter(function (a) {
+        return a.id !== id;
+      });
+      if (left.length < pending.length) {
+        commit(left);
         redraw();
         changed();
       }
+    },
+    /// Takes back the last change, a removed or erased mark too.
+    undo: function () {
+      step(past, undone);
     },
     /// Brings back what `undo` took last, until anything else changes.
     redo: function () {
-      if (undone.length > 0) {
-        pending.push(undone.pop());
-        redraw();
-        changed();
-      }
+      step(undone, past);
     },
+    /// Drops what is pending and the history with it.
     clear: function () {
-      reduceTo([]);
+      placing = null;
+      erasing = null;
+      if (pending.length + past.length + undone.length === 0) {
+        redraw();
+        return;
+      }
+      pending = [];
+      past = [];
+      undone = [];
+      redraw();
+      changed();
     },
     /// The pages in order: `{page, rotate}` for a page of the document, its
     /// `data-odr-page`, or `{blank: true, rotate}`; `rotate` is the degrees
@@ -1301,14 +1754,22 @@
         version: arranged ? 2 : 1,
         annotations: pending
           .filter(function (a) {
-            return isMark(a) && shown.indexOf(a.page) !== -1;
+            return !isPageOp(a) && shown.indexOf(a.page) !== -1;
           })
           .map(function (a) {
+            if (a.type === "erase") {
+              return {
+                page: a.page,
+                type: "erase",
+                reference: a.saved.split(" ").map(Number),
+              };
+            }
             var page = pageOf(a.page);
             if (a.type === "ink") {
               return {
                 page: a.page,
                 type: "ink",
+                stamp: a.stamp === true,
                 strokes: a.strokes.map(function (s) {
                   var out = [];
                   for (var i = 0; i < s.length; i += 2) {

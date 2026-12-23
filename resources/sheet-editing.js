@@ -3,7 +3,7 @@
 // the `setCell` and `setCellStyle` ops. The mode itself is `editing.js`.
 // Every sheet of the page gets the editor below to itself. One history holds
 // the steps of all of them in the order taken, because an op on one sheet can
-// move what a formula on another names (`sheet-scripts.md`).
+// move what a formula on another names (`spreadsheet-editing.md`).
 (function (bindEditor) {
   "use strict";
 
@@ -24,6 +24,15 @@
     // while the page applies another participant's ops: what the editors
     // record then is not sent
     remote: false,
+    // a drawn line is `<client>:<n>`, as an element `document.js` creates
+    client: Math.floor(Math.random() * 0x7fffffff),
+    lastMinted: 0,
+    // where each erased line sat, by its id, for a restore another
+    // participant sends
+    erased: new Map(),
+    isStrokeOp: function (op) {
+      return /^insertStroke$|Element$/.test(op.op);
+    },
     // one evaluator for every sheet of the page, and for the stream
     formulaModule: function () {
       return odr.editing.module();
@@ -216,6 +225,173 @@
     return table;
   }
 
+  /// Runs @p apply as the step on @p table that @p ops are.
+  function strokeStep(table, ops, apply, revert) {
+    apply();
+    shared.record({
+      sheet: editorOfTable.get(table).index(),
+      table: table,
+      replay: function (move) {
+        move();
+        odr.editing.changed();
+      },
+      ops: ops,
+      undo: revert,
+      redo: apply,
+    });
+    odr.editing.changed();
+  }
+
+  /// Draws @p stroke in @p layer as the element @p id.
+  function insertStroke(layer, stroke, id) {
+    var table = layer.closest(".odr-sheet");
+    var frame = odr.editing.strokeFrame(stroke);
+    frame.setAttribute("data-odr-id", id);
+    strokeStep(
+      table,
+      [
+        {
+          op: "insertStroke",
+          id: id,
+          sheet: editorOfTable.get(table).index(),
+          points: stroke.points,
+          color: stroke.color,
+          width: stroke.width,
+        },
+      ],
+      function () {
+        layer.appendChild(frame);
+      },
+      function () {
+        frame.remove();
+      }
+    );
+  }
+
+  /// The id @p frame states: a number the render wrote, else a created id.
+  function strokeId(frame) {
+    var id = frame.getAttribute("data-odr-id");
+    return /^[0-9]+$/.test(id) ? Number(id) : id;
+  }
+
+  /// Takes @p frames, lines of one sheet, as one step.
+  function eraseStrokes(frames) {
+    var layer = frames[0].parentNode;
+    var taken = frames.map(function (frame) {
+      return { frame: frame, layer: layer, next: null };
+    });
+    strokeStep(
+      layer.closest(".odr-sheet"),
+      frames.map(function (frame) {
+        return { op: "removeElement", id: strokeId(frame) };
+      }),
+      function () {
+        taken.forEach(function (one) {
+          one.next = one.frame.nextSibling;
+          shared.erased.set(strokeId(one.frame), one);
+          one.frame.remove();
+        });
+      },
+      function () {
+        // backwards, as each `next` is what stood there as it went
+        taken.slice().reverse().forEach(putBack);
+      }
+    );
+  }
+
+  function putBack(taken) {
+    var next = taken.next;
+    taken.layer.insertBefore(
+      taken.frame,
+      next !== null && next.parentNode === taken.layer ? next : null
+    );
+  }
+
+  /// Applies another participant's @p op on a drawn line; false where it
+  /// cannot.
+  function applyStrokeOp(op) {
+    if (op.op === "insertStroke") {
+      if (!isIndex(op.sheet, editors.length)) {
+        return false;
+      }
+      insertStroke(layerOf(editors[op.sheet].sheet.table), op, op.id);
+      return true;
+    }
+    if (op.op === "restoreElement") {
+      var taken = shared.erased.get(op.id);
+      if (taken === undefined || taken.frame.isConnected) {
+        return false;
+      }
+      strokeStep(
+        taken.layer.closest(".odr-sheet"),
+        [op],
+        function () {
+          putBack(taken);
+        },
+        function () {
+          taken.frame.remove();
+        }
+      );
+      return true;
+    }
+    var frame = Array.prototype.find.call(
+      document.querySelectorAll(".odr-sheet-shapes > .odr-stroke[data-odr-id]"),
+      function (one) {
+        return strokeId(one) === op.id;
+      }
+    );
+    if (frame === undefined) {
+      return false;
+    }
+    eraseStrokes([frame]);
+    return true;
+  }
+
+  function layerOf(table) {
+    return table.querySelector(".odr-sheet-shapes");
+  }
+
+  var strokes = {
+    offered: function () {
+      return (
+        odr.editing.scope() !== "paragraph" &&
+        document.body.getAttribute("data-odr-inserts") === null
+      );
+    },
+    ready: function (detail) {
+      if (!odr.editing.isEnabled()) {
+        return false;
+      }
+      var reason = !odr.editing.isEditable()
+        ? "readOnly"
+        : odr.editing.scope() === "paragraph"
+          ? "outOfScope"
+          : !strokes.offered()
+            ? "unsupportedEdit"
+            : null;
+      if (reason !== null) {
+        odr.editing.refuse(reason, detail);
+        return false;
+      }
+      onEach("finish")();
+      return true;
+    },
+    layerAt: function (event) {
+      var table = event.target.closest(".odr-sheet");
+      return table === null ||
+        event.target.closest(
+          ".odr-sheet-head,.odr-sheet-row-header," +
+            ".odr-sheet-grid-ruler,.odr-sheet-grid-gutter"
+        ) !== null
+        ? null
+        : layerOf(table);
+    },
+    insert: function (layer, stroke) {
+      insertStroke(layer, stroke, shared.client + ":" + ++shared.lastMinted);
+    },
+    erase: eraseStrokes,
+  };
+
   /// A host's sheet gesture. Without a `sheet` it is about the active one.
   function sheetGesture(kind) {
     return function (request) {
@@ -276,6 +452,11 @@
         return { op: "removeSheet", sheet: op.index };
       case "moveSheet":
         return { op: "moveSheet", sheet: op.index, index: op.sheet };
+      case "insertStroke":
+      case "restoreElement":
+        return { op: "removeElement", id: op.id };
+      case "removeElement":
+        return { op: "restoreElement", id: op.id };
       default:
         return null;
     }
@@ -300,6 +481,10 @@
       for (var i = 0; i < ops.length && applied; ++i) {
         if (/Sheet$/.test(ops[i].op)) {
           applied = runSheetOp(ops[i]) !== null;
+          continue;
+        }
+        if (shared.isStrokeOp(ops[i])) {
+          applied = applyStrokeOp(ops[i]);
           continue;
         }
         var editor = editorOf(ops[i].sheet);
@@ -423,8 +608,15 @@
       });
       return true;
     },
-    connect: function () {
+    strokes: strokes,
+    connect: function (id) {
       shared.connected = true;
+      shared.client = id;
+      if (shared.undone.length > 0) {
+        // what they drew has another client's id
+        shared.undone = [];
+        odr.editing.changed();
+      }
       shared.sent.clear();
     },
     disconnect: function () {
@@ -595,6 +787,13 @@
       var ops = shared.history[i].ops;
       for (var j = 0; j < ops.length; ++j) {
         var op = ops[j];
+        if (shared.isStrokeOp(op)) {
+          // no cell reads a drawing
+          if (all) {
+            result.push(op);
+          }
+          continue;
+        }
         var structure = STRUCTURE_OPS[op.op] !== undefined;
         if (!all && otherSheet && !structure) {
           continue;
@@ -2118,7 +2317,7 @@
     var cell = sheetApi.cellAt(column, row);
     if (cell === null) {
       // an empty cell of the grid past the content gets its rows and columns
-      // made first (`sheet-grid.md` decision 3)
+      // made first (`spreadsheet-editing.md` decision 14)
       if (!sheetApi.inGrid(column, row)) {
         return false;
       }
@@ -2269,13 +2468,6 @@
     event.preventDefault();
   }
 
-  var arrows = {
-    ArrowUp: [0, -1],
-    ArrowDown: [0, 1],
-    ArrowLeft: [-1, 0],
-    ArrowRight: [1, 0],
-  };
-
   /// Whether a key at @p target types into a field the page or the host owns.
   function typingIn(target) {
     return (
@@ -2285,98 +2477,9 @@
     );
   }
 
-  /// Whether the cell at a position shows anything; the grid past the
-  /// content shows nothing.
-  function isFilled(column, row) {
-    var cell = sheetApi.cellAt(column, row);
-    return cell !== null && cell.textContent.trim() !== "";
-  }
-
-  /// Where Ctrl with an arrow lands from @p at, as in a desktop application:
-  /// from a filled cell to the last filled one before a gap, else to the
-  /// next filled one, else to the edge the page reaches. Past the content
-  /// nothing is filled, so the walk stops there and goes to the edge.
-  function jumpTarget(at, step) {
-    var extent = sheetApi.extent();
-    var reach = sheetApi.reach();
-    function inside(column, row) {
-      return (
-        column >= 0 && row >= 0 && column <= reach.column && row <= reach.row
-      );
-    }
-    var column = at.column + step[0];
-    var row = at.row + step[1];
-    if (!inside(column, row)) {
-      return { column: at.column, row: at.row };
-    }
-    if (isFilled(at.column, at.row) && isFilled(column, row)) {
-      while (
-        inside(column + step[0], row + step[1]) &&
-        isFilled(column + step[0], row + step[1])
-      ) {
-        column += step[0];
-        row += step[1];
-      }
-      return { column: column, row: row };
-    }
-    while (!isFilled(column, row)) {
-      var past =
-        (step[0] > 0 && column >= extent.columns) ||
-        (step[1] > 0 && row >= extent.rows);
-      if (past || !inside(column + step[0], row + step[1])) {
-        return {
-          column: step[0] > 0 ? reach.column : column,
-          row: step[1] > 0 ? reach.row : row,
-        };
-      }
-      column += step[0];
-      row += step[1];
-    }
-    return { column: column, row: row };
-  }
-
-  /// Ctrl or Cmd with an arrow, Home or End moves the pin, Shift widening
-  /// the selection; true where the key was one of them.
-  function jumpKey(event) {
-    var at = sheetApi.pinned();
-    if (at === null || at.column === null || at.row === null) {
-      return false;
-    }
-    var to;
-    if (arrows[event.key] !== undefined) {
-      var from = event.shiftKey ? sheetApi.selection().focus || at : at;
-      to = jumpTarget(from, arrows[event.key]);
-    } else if (event.key === "Home") {
-      to = { column: 0, row: 0 };
-    } else if (event.key === "End") {
-      var extent = sheetApi.extent();
-      to = { column: extent.columns - 1, row: extent.rows - 1 };
-    } else {
-      return false;
-    }
-    if (event.shiftKey) {
-      sheetApi.select(to);
-    } else {
-      sheetApi.goToCell(to.column, to.row);
-    }
-    return true;
-  }
-
   /// What a pinned cell does with a key when no editor is open. Captured, so
   /// these never reach the pin and the sort beneath. The chord is `editing.js`'s.
   function pinnedKey(event) {
-    if (
-      (event.ctrlKey || event.metaKey) &&
-      !event.altKey &&
-      odr.editing.isEnabled() &&
-      overlay === null &&
-      !typingIn(event.target) &&
-      jumpKey(event)
-    ) {
-      event.stopPropagation();
-      event.preventDefault();
-      return;
-    }
     if (
       !odr.editing.isEnabled() ||
       overlay !== null ||
@@ -2393,18 +2496,7 @@
       return;
     }
 
-    var step =
-      arrows[event.key] ||
-      (event.key === "Tab" ? [event.shiftKey ? -1 : 1, 0] : null);
-    if (step !== null) {
-      // shift with an arrow moves the focus, anything else the pin
-      var widens = event.shiftKey && arrows[event.key] !== undefined;
-      var from = widens ? sheetApi.selection().focus : at;
-      var to = { column: from.column + step[0], row: from.row + step[1] };
-      if (!(widens ? sheetApi.select(to) : sheetApi.pin(to))) {
-        refuseCut(to.column, to.row);
-      }
-    } else if (event.key === "Enter" || event.key === "F2") {
+    if (event.key === "Enter" || event.key === "F2") {
       edit(at.column, at.row, null);
     } else if (event.key === "Delete" || event.key === "Backspace") {
       if (!refuseAt(at.column, at.row)) {
@@ -2422,6 +2514,13 @@
   if (odr.takesKeys("navigation")) {
     document.addEventListener("keydown", pinnedKey, true);
   }
+
+  // `spreadsheet.js` moves the pin; a move past the cut is refused here
+  table.addEventListener("odr-sheet-move-refused", function (event) {
+    if (odr.editing.isEnabled()) {
+      refuseCut(event.detail.column, event.detail.row);
+    }
+  });
 
   window.addEventListener("resize", function () {
     if (overlay !== null) {
@@ -2779,9 +2878,9 @@
     odr.editing.selectionMoved();
   });
 
-  /// The pin and the focus as `docs/design/presence.md` decision 2 addresses
-  /// them; a header's row or column spans what the page renders. Null where
-  /// nothing is pinned.
+  /// The pin and the focus as `collaborative-editing.md` presence item 2
+  /// addresses them; a header's row or column spans what the page renders.
+  /// Null where nothing is pinned.
   function presence() {
     var range = sheetApi.selection();
     if (range === null) {
@@ -2996,8 +3095,8 @@
 
   /// Formats the selection; on an empty cell of the grid past the content,
   /// its rows and columns are made first, and the step owns them as an
-  /// edit's does (`sheet-grid.md` decision 3). A style `formatCells` refuses
-  /// takes them away again.
+  /// edit's does (`spreadsheet-editing.md` decision 14). A style
+  /// `formatCells` refuses takes them away again.
   function format(style) {
     var pin = sheetApi.pinned();
     var made = null;
